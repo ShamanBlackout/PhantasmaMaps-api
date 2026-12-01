@@ -8,11 +8,17 @@ import {
   withDatabaseTransaction,
 } from "./database";
 import {
+  isSmartContractAddress,
+  resolveKnownAddressLabel,
+} from "./knownAddressRegistry";
+import {
   CandidateCode,
   DEFAULT_LABEL_SOURCE,
   DEFAULT_LABEL_VERSION,
   DEFAULT_RUBRIC_GUARDS,
+  LEGACY_LABEL_SOURCES,
   LabelingMetrics,
+  PROTECTED_LABEL_SOURCES,
   RubricGuards,
   classifyCandidate,
   computeLabelConfidence,
@@ -61,6 +67,8 @@ interface LabelingCandidateRow {
   high_outbound: boolean;
   high_in_counterparties: boolean;
   high_out_counterparties: boolean;
+  balance_normalized: string | null;
+  supply_share_pct: string | null;
   candidate_label: CandidateCode;
 }
 
@@ -73,6 +81,12 @@ interface DryRunSummaryByToken {
   hubReceiverCount: number;
   distributorCount: number;
   hubCount: number;
+  vaultCount: number;
+  whaleAccumulatorCount: number;
+  whaleDistributorCount: number;
+  activeTraderCount: number;
+  accumulatorCount: number;
+  smartContractCount: number;
   labeledCount: number;
 }
 
@@ -292,6 +306,7 @@ interface LabelApplyCandidate {
   tokenSymbol: string;
   address: string;
   code: CandidateCode;
+  isKnownRegistry: boolean;
   label: string;
   labelType: string;
   labelSource: string;
@@ -340,6 +355,9 @@ function toLabelingMetrics(row: LabelingCandidateRow | RawLabelingRow): Labeling
     highOutbound: Boolean(row.high_outbound),
     highInCounterparties: Boolean(row.high_in_counterparties),
     highOutCounterparties: Boolean(row.high_out_counterparties),
+    balanceNormalized: toNumber(row.balance_normalized),
+    supplySharePct: toNumber(row.supply_share_pct),
+    isContract: isSmartContractAddress(row.address),
   };
 }
 
@@ -378,26 +396,41 @@ function buildApplyCandidate(
     "labelSource" | "labelVersion" | "changedBy"
   >,
 ): LabelApplyCandidate {
+  const tokenSymbol = String(row.token_symbol);
+  const address = String(row.address);
+  const knownEntry = resolveKnownAddressLabel(address, tokenSymbol);
   const code = row.candidate_label;
   const metrics = toLabelingMetrics(row);
-  const labelType = toLabelType(code);
-  const labelConfidence = computeLabelConfidence(
-    code,
-    metrics,
-    row.population_size,
-  );
+  const labelType = knownEntry ? knownEntry.labelType : toLabelType(code);
+  const label = knownEntry ? knownEntry.label : toDisplayLabel(code);
+  const labelSource = knownEntry ? knownEntry.labelSource : options.labelSource;
+  const labelConfidence = knownEntry
+    ? knownEntry.confidence
+    : computeLabelConfidence(code, metrics, row.population_size);
 
-  const { highInbound, highOutbound, highInCounterparties, highOutCounterparties, ...numericMetrics } = metrics;
+  const {
+    highInbound,
+    highOutbound,
+    highInCounterparties,
+    highOutCounterparties,
+    balanceNormalized,
+    supplySharePct,
+    isContract,
+    ...numericMetrics
+  } = metrics;
   const labelEvidence = {
-    model: "labelingDryRun",
+    model: knownEntry ? "knownAddressRegistry" : "labelingDryRun",
     rubricVersion: options.labelVersion,
     computedAt: new Date().toISOString(),
     candidateLabel: code,
     labelType,
+    isContract: Boolean(isContract),
     populationSize: row.population_size,
     // Rounded so float jitter from ongoing syncs doesn't register as a label change.
     metrics: {
       ...numericMetrics,
+      balanceNormalized: roundStat(balanceNormalized ?? 0),
+      supplySharePct: roundStat(supplySharePct ?? 0),
       inPercentRank: roundStat(numericMetrics.inPercentRank),
       outPercentRank: roundStat(numericMetrics.outPercentRank),
       inZScoreLog: roundStat(numericMetrics.inZScoreLog),
@@ -414,12 +447,13 @@ function buildApplyCandidate(
   };
 
   return {
-    tokenSymbol: String(row.token_symbol),
-    address: String(row.address),
+    tokenSymbol,
+    address,
     code,
-    label: toDisplayLabel(code),
+    isKnownRegistry: Boolean(knownEntry),
+    label,
     labelType,
-    labelSource: options.labelSource,
+    labelSource,
     labelVersion: options.labelVersion,
     labelConfidence,
     labelEvidenceJson: JSON.stringify(labelEvidence),
@@ -444,7 +478,11 @@ async function applyLabelsToNodes(
       }),
     )
     .filter((candidate) => {
-      if (!options.includeNormalLabels && candidate.code === "normal") {
+      if (
+        !candidate.isKnownRegistry &&
+        !options.includeNormalLabels &&
+        candidate.code === "normal"
+      ) {
         applySkippedByNormal += 1;
         rejected.push(candidate);
         return false;
@@ -511,8 +549,11 @@ async function applyLabelsToNodes(
         );
       }
 
+      const protectedSourcesList = PROTECTED_LABEL_SOURCES.map(
+        (source) => `'${source}'`,
+      ).join(", ");
       const protectManualClause = options.protectManualLabels
-        ? "COALESCE(n.label_source, '') <> 'manual'"
+        ? `COALESCE(n.label_source, '') NOT IN (${protectedSourcesList})`
         : "TRUE";
 
       const queryResult = await client.query<{ updated_count: string }>(
@@ -982,7 +1023,13 @@ function buildLabelingQuery(
   hasWindow: boolean,
   hasTokenFilter: boolean,
 ): string {
-  const params: string[] = ["token_symbol <> $1"];
+  const params: string[] = [
+    "token_symbol <> $1",
+    "COALESCE(event_kind, 'transfer') = 'transfer'",
+    "from_address <> to_address",
+    "from_address ~ '^[PS][a-zA-Z0-9]{20,}$'",
+    "to_address ~ '^[PS][a-zA-Z0-9]{20,}$'",
+  ];
   let nextParam = 2;
 
   if (hasWindow) {
@@ -1128,33 +1175,50 @@ function buildLabelingQuery(
         JOIN mad m
           ON m.token_symbol = lm.token_symbol
     )
-    SELECT token_symbol,
-           address,
-           in_tx_count::text,
-           out_tx_count::text,
-           in_unique_counterparties::text,
-           out_unique_counterparties::text,
-           in_volume::text,
-           out_volume::text,
-           in_percent_rank::text,
-           out_percent_rank::text,
-           in_z_score_log::text,
-           out_z_score_log::text,
-           in_mad_score_log::text,
-           out_mad_score_log::text,
-           high_inbound,
-           high_outbound,
-           high_in_counterparties,
-           high_out_counterparties
+    SELECT scored.token_symbol,
+           scored.address,
+           scored.in_tx_count::text,
+           scored.out_tx_count::text,
+           scored.in_unique_counterparties::text,
+           scored.out_unique_counterparties::text,
+           scored.in_volume::text,
+           scored.out_volume::text,
+           scored.in_percent_rank::text,
+           scored.out_percent_rank::text,
+           scored.in_z_score_log::text,
+           scored.out_z_score_log::text,
+           scored.in_mad_score_log::text,
+           scored.out_mad_score_log::text,
+           scored.high_inbound,
+           scored.high_outbound,
+           scored.high_in_counterparties,
+           scored.high_out_counterparties,
+           COALESCE(n.balance_normalized, 0::numeric)::text AS balance_normalized,
+           CASE
+             WHEN COALESCE(tm.current_supply_normalized::numeric, 0::numeric) > 0::numeric
+               THEN LEAST(
+                 100::numeric,
+                 GREATEST(
+                   0::numeric,
+                   (COALESCE(n.balance_normalized, 0::numeric) / tm.current_supply_normalized::numeric) * 100::numeric
+                 )
+               )::text
+             ELSE '0'
+           END AS supply_share_pct
       FROM scored
-     ORDER BY token_symbol ASC,
+      LEFT JOIN nodes n
+        ON n.token_symbol = scored.token_symbol
+       AND n.address = scored.address
+      LEFT JOIN token_metadata tm
+        ON tm.token_symbol = scored.token_symbol
+     ORDER BY scored.token_symbol ASC,
               GREATEST(
-                COALESCE(in_mad_score_log, 0::numeric),
-                COALESCE(out_mad_score_log, 0::numeric),
-                COALESCE(in_z_score_log, 0::numeric),
-                COALESCE(out_z_score_log, 0::numeric)
+                COALESCE(scored.in_mad_score_log, 0::numeric),
+                COALESCE(scored.out_mad_score_log, 0::numeric),
+                COALESCE(scored.in_z_score_log, 0::numeric),
+                COALESCE(scored.out_z_score_log, 0::numeric)
               ) DESC,
-              address ASC`;
+              scored.address ASC`;
 }
 
 function summarizeByToken(
@@ -1174,6 +1238,12 @@ function summarizeByToken(
       hubReceiverCount: 0,
       distributorCount: 0,
       hubCount: 0,
+      vaultCount: 0,
+      whaleAccumulatorCount: 0,
+      whaleDistributorCount: 0,
+      activeTraderCount: 0,
+      accumulatorCount: 0,
+      smartContractCount: 0,
       labeledCount: 0,
     };
 
@@ -1183,6 +1253,12 @@ function summarizeByToken(
     if (row.candidate_label === "hub_receiver") existing.hubReceiverCount += 1;
     if (row.candidate_label === "distributor") existing.distributorCount += 1;
     if (row.candidate_label === "hub") existing.hubCount += 1;
+    if (row.candidate_label === "vault") existing.vaultCount += 1;
+    if (row.candidate_label === "whale_accumulator") existing.whaleAccumulatorCount += 1;
+    if (row.candidate_label === "whale_distributor") existing.whaleDistributorCount += 1;
+    if (row.candidate_label === "active_trader") existing.activeTraderCount += 1;
+    if (row.candidate_label === "accumulator") existing.accumulatorCount += 1;
+    if (row.candidate_label === "smart_contract") existing.smartContractCount += 1;
     if (row.candidate_label !== "normal") existing.labeledCount += 1;
 
     buckets.set(tokenSymbol, existing);
@@ -1384,7 +1460,13 @@ async function runLabelingDryRun(): Promise<void> {
         protectManualLabels,
         includeNormalLabels,
         clearStaleLabels,
-        clearableSources: [...new Set([labelSource, DEFAULT_LABEL_SOURCE])],
+        clearableSources: [
+          ...new Set([
+            labelSource,
+            DEFAULT_LABEL_SOURCE,
+            ...LEGACY_LABEL_SOURCES,
+          ]),
+        ],
         labelSource,
         labelVersion,
         changedBy,
@@ -1453,7 +1535,7 @@ async function runLabelingDryRun(): Promise<void> {
 
   for (const token of summary) {
     console.log(
-      `  ${token.tokenSymbol}: scored=${token.addressesScored}, highIn=${token.highInboundCount}, highOut=${token.highOutboundCount}, hubReceiver=${token.hubReceiverCount}, dist=${token.distributorCount}, hub=${token.hubCount}, labeled=${token.labeledCount}${token.belowMinPopulation ? " (below min population)" : ""}`,
+      `  ${token.tokenSymbol}: scored=${token.addressesScored}, highIn=${token.highInboundCount}, highOut=${token.highOutboundCount}, hubReceiver=${token.hubReceiverCount}, dist=${token.distributorCount}, hub=${token.hubCount}, vault=${token.vaultCount}, whaleAcc=${token.whaleAccumulatorCount}, whaleDist=${token.whaleDistributorCount}, trader=${token.activeTraderCount}, contract=${token.smartContractCount}, labeled=${token.labeledCount}${token.belowMinPopulation ? " (below min population)" : ""}`,
     );
   }
 }
