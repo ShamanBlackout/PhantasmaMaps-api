@@ -51,14 +51,21 @@ export {
 export {
   getTopHolders,
   getAvailableTokens,
+  getAvailableTokenIconSymbols,
   getTokenMetadata,
+  getTokenIcon,
   getFullTokenGraph,
   getAddressSubgraph,
   getAddressActivity,
   getAddressConnections,
   findAddressPaths,
 } from "./db/graphQueries";
-export { getTransactionsPage, getLabeledNodes } from "./db/listQueries";
+export {
+  getTransactionsPage,
+  getLabeledNodes,
+  searchTokenHolders,
+  getWalletSummaries,
+} from "./db/listQueries";
 export {
   refreshTokenAnalyticsForDate,
   refreshAllTokenAnalyticsForDate,

@@ -9,6 +9,11 @@ import {
   toDisplayLabel,
   toLabelType,
 } from "./labelingRubric";
+import {
+  isSmartContractAddress,
+  isUserWalletAddress,
+  resolveKnownAddressLabel,
+} from "./knownAddressRegistry";
 
 function metrics(overrides: Partial<LabelingMetrics> = {}): LabelingMetrics {
   return {
@@ -147,4 +152,149 @@ test("path terminal detection accepts legacy and display labels", () => {
   assert.equal(isPathTerminalLabel("distributor", "Distributor"), false);
   assert.equal(isPathTerminalLabel(null, "Treasury"), false);
   assert.equal(isPathTerminalLabel(null, null), false);
+});
+
+test("classifies revamped vault, whale, trader, accumulator, and smart contract roles", () => {
+  assert.equal(
+    classifyCandidate(
+      metrics({
+        highInbound: false,
+        highOutbound: false,
+        highInCounterparties: false,
+        highOutCounterparties: false,
+        inTxCount: 5,
+        outTxCount: 1,
+        inVolume: 50000,
+        outVolume: 100,
+        supplySharePct: 3.5,
+      }),
+      500,
+    ),
+    "vault",
+  );
+
+  assert.equal(
+    classifyCandidate(
+      metrics({
+        highOutbound: false,
+        highInCounterparties: false,
+        highOutCounterparties: false,
+        inTxCount: 10,
+        outTxCount: 4,
+        inVolume: 10000,
+        outVolume: 2000,
+        supplySharePct: 1.5,
+      }),
+      500,
+    ),
+    "whale_accumulator",
+  );
+
+  assert.equal(
+    classifyCandidate(
+      metrics({
+        highInbound: false,
+        highInCounterparties: false,
+        highOutCounterparties: false,
+        inTxCount: 4,
+        outTxCount: 12,
+        inVolume: 1000,
+        outVolume: 8000,
+        supplySharePct: 1.5,
+      }),
+      500,
+    ),
+    "whale_distributor",
+  );
+
+  assert.equal(
+    classifyCandidate(
+      metrics({
+        highInCounterparties: false,
+        highOutCounterparties: false,
+        inVolume: 1000,
+        outVolume: 950,
+      }),
+      500,
+    ),
+    "active_trader",
+  );
+
+  assert.equal(
+    classifyCandidate(
+      metrics({
+        highOutbound: false,
+        highInCounterparties: false,
+        highOutCounterparties: false,
+        inVolume: 5000,
+        outVolume: 500,
+      }),
+      500,
+    ),
+    "accumulator",
+  );
+
+  assert.equal(
+    classifyCandidate(
+      metrics({
+        highInbound: false,
+        highOutbound: false,
+        highInCounterparties: false,
+        highOutCounterparties: false,
+        isContract: true,
+      }),
+      3,
+    ),
+    "smart_contract",
+  );
+  assert.equal(computeLabelConfidence("smart_contract", metrics(), 3), 0.95);
+});
+
+test("knownAddressRegistry detects contract prefixes and resolves built-in & env entries", () => {
+  assert.equal(
+    isSmartContractAddress("S1111111111111111111111111111111111"),
+    true,
+  );
+  assert.equal(
+    isUserWalletAddress("P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF"),
+    true,
+  );
+  const burnEntry = resolveKnownAddressLabel(
+    "S1111111111111111111111111111111111",
+    "SOUL",
+  );
+  assert.equal(burnEntry?.labelType, "burn");
+  assert.equal(burnEntry?.labelSource, "known_registry");
+
+  const prevEnv = process.env.KNOWN_ADDRESS_LABELS_JSON;
+  process.env.KNOWN_ADDRESS_LABELS_JSON = JSON.stringify({
+    P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF: {
+      label: "KuCoin Hot Wallet",
+      labelType: "hub",
+      confidence: 0.99,
+      tokenSymbols: ["SOUL"],
+    },
+  });
+  try {
+    assert.equal(
+      resolveKnownAddressLabel(
+        "P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF",
+        "SOUL",
+      )?.label,
+      "KuCoin Hot Wallet",
+    );
+    assert.equal(
+      resolveKnownAddressLabel(
+        "P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF",
+        "KCAL",
+      ),
+      null,
+    );
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.KNOWN_ADDRESS_LABELS_JSON;
+    } else {
+      process.env.KNOWN_ADDRESS_LABELS_JSON = prevEnv;
+    }
+  }
 });

@@ -129,6 +129,7 @@ Purpose: the public database API. It is a barrel that re-exports the functions b
 | `src/db/ingestion.ts` | Sync-state reads and transfer/node/edge/metadata upserts |
 | `src/db/amountNormalization.ts` | Normalized balance and amount maintenance routines |
 | `src/db/graphQueries.ts` | Token, holder, graph, subgraph and path queries (with the in-process subgraph cache) |
+| `src/db/tracePathSearch.ts` | DB-free directed path enumeration and ranking used by `findAddressPaths` |
 | `src/db/listQueries.ts` | Paginated transaction and labeled-node queries |
 | `src/db/analytics.ts` | Daily token metrics and top movers |
 | `src/db/apiCache.ts` | Persistent API response cache and precomputed views |
@@ -179,6 +180,7 @@ Purpose: the public database API. It is a barrel that re-exports the functions b
 - `getTokenMetadata(tokenSymbol)`: return a single token metadata record.
 - `getFullTokenGraph(tokenSymbol)`: fetch full edges and participating nodes for one token.
 - `getAddressSubgraph(tokenSymbol, rootAddress, depth, edgeLimit)`: traverse outward from an address and return a bounded subgraph.
+- `findAddressPaths({ tokenSymbol, fromAddress, toAddress, maxHops, pathLimit })`: backs `GET /trace/paths`. Returns only directed Source → Destination paths: every hop follows a real transfer in its sending direction, no wallet repeats, and every path ends at the destination. Paths are ordered by hop count, then by bottleneck (smallest hop) volume. Each hop carries its transfer count/volume (counting stops at 50,000 transfers, flagged by `transactionCountCapped`) and its 5 most recent transfers. `truncated` is `true` when a discovery, candidate (500 paths) or step budget stopped the search early, in which case `totalPaths` is a lower bound.
 - `getTransactionsPage(options)`: return paginated transaction rows with optional filters.
 
 ### `src/syncService.ts`

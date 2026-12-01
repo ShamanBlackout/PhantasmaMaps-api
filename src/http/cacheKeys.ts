@@ -94,12 +94,7 @@ export function buildTracePathsCacheKey(request: Request): string {
     1,
     100,
   );
-  const stopAtTerminalsRaw = String(request.query.stopAtTerminals ?? "true")
-    .trim()
-    .toLowerCase();
-  const stopAtTerminals = !["false", "0", "no", "off"].includes(
-    stopAtTerminalsRaw,
-  );
 
-  return `trace-paths:${tokenSymbol}:${fromAddress}:${toAddress}:${maxHops}:${pathLimit}:${stopAtTerminals ? "1" : "0"}`;
+  // "directed-v2" keeps results from the old undirected search out of the cache.
+  return `trace-paths:${tokenSymbol}:directed-v2:${fromAddress}:${toAddress}:${maxHops}:${pathLimit}`;
 }

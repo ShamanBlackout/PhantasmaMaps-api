@@ -6,6 +6,8 @@ import {
 import { databasePool, withDatabaseTransaction } from "./connection";
 import { getAvailableTokens } from "./graphQueries";
 
+const WALLET_ADDRESS_REGEX = "^[PS][a-zA-Z0-9]{20,}$";
+
 function normalizeBucketDate(bucketDate: Date): string {
   const year = bucketDate.getUTCFullYear();
   const month = String(bucketDate.getUTCMonth() + 1).padStart(2, "0");
@@ -38,12 +40,22 @@ function mapTokenTopMoverRow(row: QueryResultRow): TokenTopMoverRecord {
   return {
     tokenSymbol: String(row.token_symbol),
     address: String(row.address),
+    label: row.label ? String(row.label) : null,
+    labelType: row.label_type ? String(row.label_type) : null,
+    labelSource: row.label_source ? String(row.label_source) : null,
+    labelConfidence:
+      row.label_confidence === null || row.label_confidence === undefined
+        ? null
+        : Number(row.label_confidence),
     latestDate: String(row.latest_date),
     baselineDate: String(row.baseline_date),
     latestBalance: Number(row.latest_balance ?? 0),
     baselineBalance: Number(row.baseline_balance ?? 0),
     deltaBalance: Number(row.delta_balance ?? 0),
-    deltaPct: Number(row.delta_pct ?? 0),
+    deltaPct:
+      row.delta_pct === null || row.delta_pct === undefined
+        ? null
+        : Number(row.delta_pct),
   };
 }
 
@@ -61,73 +73,260 @@ export async function refreshTokenAnalyticsForDate(
       [tokenSymbol, normalizedBucketDate],
     );
 
-    await client.query(
-      `INSERT INTO wallet_daily_balances (
-         token_symbol,
-         address,
-         bucket_date,
-         balance,
-         balance_normalized,
-         share_of_supply,
-         wallet_type,
-         first_seen_at,
-         last_seen_at,
-         created_at,
-         updated_at
-       )
-       WITH balance_ledger AS (
-         SELECT
+    const priorDayCheck = await client.query<{ has_prior: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM wallet_daily_balances
+          WHERE token_symbol = $1
+            AND bucket_date = ($2::date - INTERVAL '1 day')::date
+          LIMIT 1
+       ) AS has_prior`,
+      [tokenSymbol, normalizedBucketDate],
+    );
+    const hasPriorDay = Boolean(priorDayCheck.rows[0]?.has_prior);
+
+    if (hasPriorDay) {
+      // Roll forward from the previous day's balances + only this bucket day's ledger events.
+      await client.query(
+        `INSERT INTO wallet_daily_balances (
+           token_symbol,
            address,
-           SUM(delta) AS balance_normalized
-         FROM (
+           bucket_date,
+           balance,
+           balance_normalized,
+           share_of_supply,
+           wallet_type,
+           first_seen_at,
+           last_seen_at,
+           created_at,
+           updated_at
+         )
+         WITH prev_balances AS (
+           SELECT
+             address,
+             COALESCE(balance_normalized, 0::numeric) AS balance_normalized,
+             first_seen_at,
+             last_seen_at
+           FROM wallet_daily_balances
+           WHERE token_symbol = $1
+             AND bucket_date = ($2::date - INTERVAL '1 day')::date
+             AND address ~ '${WALLET_ADDRESS_REGEX}'
+         ),
+         day_deltas AS (
            SELECT
              to_address AS address,
-             COALESCE(amount_normalized, 0::numeric) AS delta
+             COALESCE(amount_normalized, 0::numeric) AS delta,
+             timestamp
            FROM transactions
            WHERE token_symbol = $1
+             AND timestamp >= ($2::date)::timestamp
              AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
-             AND COALESCE(to_address, '') <> ''
+             AND to_address ~ '${WALLET_ADDRESS_REGEX}'
+             AND (
+               COALESCE(event_kind, 'transfer') = 'mint'
+               OR (
+                 COALESCE(event_kind, 'transfer') = 'transfer'
+                 AND from_address IS DISTINCT FROM to_address
+               )
+             )
            UNION ALL
            SELECT
              from_address AS address,
-             -COALESCE(amount_normalized, 0::numeric) AS delta
+             -COALESCE(amount_normalized, 0::numeric) AS delta,
+             timestamp
            FROM transactions
            WHERE token_symbol = $1
+             AND timestamp >= ($2::date)::timestamp
              AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
-             AND COALESCE(from_address, '') <> ''
-         ) deltas
-         GROUP BY address
-       )
-       SELECT
-         $1 AS token_symbol,
-         bl.address,
-         $2::date AS bucket_date,
-         COALESCE(bl.balance_normalized, 0::numeric) AS balance,
-         COALESCE(bl.balance_normalized, 0::numeric) AS balance_normalized,
-         CASE
-           WHEN COALESCE(tm.current_supply_normalized::numeric, 0::numeric) > 0
-             THEN (COALESCE(bl.balance_normalized, 0::numeric) / tm.current_supply_normalized::numeric) * 100::numeric
-           ELSE 0::numeric
-         END AS share_of_supply,
-         NULL::text AS wallet_type,
-         NULL::timestamp AS first_seen_at,
-         NULL::timestamp AS last_seen_at,
-         NOW(),
-         NOW()
-       FROM balance_ledger bl
-       LEFT JOIN token_metadata tm
-         ON tm.token_symbol = $1
-       WHERE COALESCE(bl.balance_normalized, 0::numeric) > 0::numeric
-       ON CONFLICT (token_symbol, address, bucket_date) DO UPDATE
-         SET balance = EXCLUDED.balance,
-             balance_normalized = EXCLUDED.balance_normalized,
-             share_of_supply = EXCLUDED.share_of_supply,
-             wallet_type = EXCLUDED.wallet_type,
-             first_seen_at = EXCLUDED.first_seen_at,
-             last_seen_at = EXCLUDED.last_seen_at,
-             updated_at = NOW()`,
-      [tokenSymbol, normalizedBucketDate],
-    );
+             AND from_address ~ '${WALLET_ADDRESS_REGEX}'
+             AND (
+               COALESCE(event_kind, 'transfer') = 'burn'
+               OR (
+                 COALESCE(event_kind, 'transfer') = 'transfer'
+                 AND from_address IS DISTINCT FROM to_address
+               )
+             )
+         ),
+         day_agg AS (
+           SELECT
+             address,
+             SUM(delta) AS delta,
+             MIN(timestamp) AS day_first_seen_at,
+             MAX(timestamp) AS day_last_seen_at
+           FROM day_deltas
+           GROUP BY address
+         ),
+         balance_ledger AS (
+           SELECT
+             COALESCE(p.address, d.address) AS address,
+             COALESCE(p.balance_normalized, 0::numeric) + COALESCE(d.delta, 0::numeric) AS balance_normalized,
+             CASE
+               WHEN p.first_seen_at IS NOT NULL AND d.day_first_seen_at IS NOT NULL
+                 THEN LEAST(p.first_seen_at, d.day_first_seen_at)
+               ELSE COALESCE(p.first_seen_at, d.day_first_seen_at)
+             END AS first_seen_at,
+             CASE
+               WHEN p.last_seen_at IS NOT NULL AND d.day_last_seen_at IS NOT NULL
+                 THEN GREATEST(p.last_seen_at, d.day_last_seen_at)
+               ELSE COALESCE(p.last_seen_at, d.day_last_seen_at)
+             END AS last_seen_at
+           FROM prev_balances p
+           FULL OUTER JOIN day_agg d
+             ON d.address = p.address
+         ),
+         positive_ledger AS (
+           SELECT
+             address,
+             balance_normalized,
+             first_seen_at,
+             last_seen_at,
+             SUM(balance_normalized) OVER () AS tracked_supply
+           FROM balance_ledger
+           WHERE COALESCE(balance_normalized, 0::numeric) > 0::numeric
+         )
+         SELECT
+           $1 AS token_symbol,
+           pl.address,
+           $2::date AS bucket_date,
+           pl.balance_normalized AS balance,
+           pl.balance_normalized AS balance_normalized,
+           CASE
+             WHEN COALESCE(NULLIF(tm.current_supply_normalized::numeric, 0::numeric), pl.tracked_supply, 0::numeric) > 0::numeric
+               THEN LEAST(
+                 100::numeric,
+                 GREATEST(
+                   0::numeric,
+                   (pl.balance_normalized / COALESCE(NULLIF(tm.current_supply_normalized::numeric, 0::numeric), pl.tracked_supply)) * 100::numeric
+                 )
+               )
+             ELSE 0::numeric
+           END AS share_of_supply,
+           COALESCE(n.label_type, n.label) AS wallet_type,
+           pl.first_seen_at,
+           pl.last_seen_at,
+           NOW(),
+           NOW()
+         FROM positive_ledger pl
+         LEFT JOIN token_metadata tm
+           ON tm.token_symbol = $1
+         LEFT JOIN nodes n
+           ON n.token_symbol = $1
+          AND n.address = pl.address
+         ON CONFLICT (token_symbol, address, bucket_date) DO UPDATE
+           SET balance = EXCLUDED.balance,
+               balance_normalized = EXCLUDED.balance_normalized,
+               share_of_supply = EXCLUDED.share_of_supply,
+               wallet_type = EXCLUDED.wallet_type,
+               first_seen_at = EXCLUDED.first_seen_at,
+               last_seen_at = EXCLUDED.last_seen_at,
+               updated_at = NOW()`,
+        [tokenSymbol, normalizedBucketDate],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO wallet_daily_balances (
+           token_symbol,
+           address,
+           bucket_date,
+           balance,
+           balance_normalized,
+           share_of_supply,
+           wallet_type,
+           first_seen_at,
+           last_seen_at,
+           created_at,
+           updated_at
+         )
+         WITH balance_ledger AS (
+           SELECT
+             address,
+             SUM(delta) AS balance_normalized,
+             MIN(timestamp) AS first_seen_at,
+             MAX(timestamp) AS last_seen_at
+           FROM (
+             SELECT
+               to_address AS address,
+               COALESCE(amount_normalized, 0::numeric) AS delta,
+               timestamp
+             FROM transactions
+             WHERE token_symbol = $1
+               AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
+               AND to_address ~ '${WALLET_ADDRESS_REGEX}'
+               AND (
+                 COALESCE(event_kind, 'transfer') = 'mint'
+                 OR (
+                   COALESCE(event_kind, 'transfer') = 'transfer'
+                   AND from_address IS DISTINCT FROM to_address
+                 )
+               )
+             UNION ALL
+             SELECT
+               from_address AS address,
+               -COALESCE(amount_normalized, 0::numeric) AS delta,
+               timestamp
+             FROM transactions
+             WHERE token_symbol = $1
+               AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
+               AND from_address ~ '${WALLET_ADDRESS_REGEX}'
+               AND (
+                 COALESCE(event_kind, 'transfer') = 'burn'
+                 OR (
+                   COALESCE(event_kind, 'transfer') = 'transfer'
+                   AND from_address IS DISTINCT FROM to_address
+                 )
+               )
+           ) deltas
+           GROUP BY address
+         ),
+         positive_ledger AS (
+           SELECT
+             address,
+             balance_normalized,
+             first_seen_at,
+             last_seen_at,
+             SUM(balance_normalized) OVER () AS tracked_supply
+           FROM balance_ledger
+           WHERE COALESCE(balance_normalized, 0::numeric) > 0::numeric
+         )
+         SELECT
+           $1 AS token_symbol,
+           pl.address,
+           $2::date AS bucket_date,
+           pl.balance_normalized AS balance,
+           pl.balance_normalized AS balance_normalized,
+           CASE
+             WHEN COALESCE(NULLIF(tm.current_supply_normalized::numeric, 0::numeric), pl.tracked_supply, 0::numeric) > 0::numeric
+               THEN LEAST(
+                 100::numeric,
+                 GREATEST(
+                   0::numeric,
+                   (pl.balance_normalized / COALESCE(NULLIF(tm.current_supply_normalized::numeric, 0::numeric), pl.tracked_supply)) * 100::numeric
+                 )
+               )
+             ELSE 0::numeric
+           END AS share_of_supply,
+           COALESCE(n.label_type, n.label) AS wallet_type,
+           pl.first_seen_at,
+           pl.last_seen_at,
+           NOW(),
+           NOW()
+         FROM positive_ledger pl
+         LEFT JOIN token_metadata tm
+           ON tm.token_symbol = $1
+         LEFT JOIN nodes n
+           ON n.token_symbol = $1
+          AND n.address = pl.address
+         ON CONFLICT (token_symbol, address, bucket_date) DO UPDATE
+           SET balance = EXCLUDED.balance,
+               balance_normalized = EXCLUDED.balance_normalized,
+               share_of_supply = EXCLUDED.share_of_supply,
+               wallet_type = EXCLUDED.wallet_type,
+               first_seen_at = EXCLUDED.first_seen_at,
+               last_seen_at = EXCLUDED.last_seen_at,
+               updated_at = NOW()`,
+        [tokenSymbol, normalizedBucketDate],
+      );
+    }
 
     await client.query(
       `DELETE FROM wallet_daily_activity
@@ -142,6 +341,7 @@ export async function refreshTokenAnalyticsForDate(
            token_symbol,
            from_address,
            to_address,
+           COALESCE(event_kind, 'transfer') AS event_kind,
            COALESCE(amount_normalized, 0::numeric) AS amount_normalized,
            timestamp
          FROM transactions
@@ -153,24 +353,40 @@ export async function refreshTokenAnalyticsForDate(
          SELECT
            token_symbol,
            to_address AS address,
-           from_address AS counterparty,
+           CASE
+             WHEN event_kind = 'transfer'
+               AND from_address IS DISTINCT FROM to_address
+               AND from_address ~ '${WALLET_ADDRESS_REGEX}'
+               THEN from_address
+             ELSE NULL
+           END AS counterparty,
            1 AS incoming_tx_count,
            0 AS outgoing_tx_count,
            amount_normalized AS incoming_volume,
            0::numeric AS outgoing_volume,
            timestamp
          FROM scoped_transactions
+         WHERE event_kind IN ('transfer', 'mint')
+           AND to_address ~ '${WALLET_ADDRESS_REGEX}'
          UNION ALL
          SELECT
            token_symbol,
            from_address AS address,
-           to_address AS counterparty,
+           CASE
+             WHEN event_kind = 'transfer'
+               AND to_address IS DISTINCT FROM from_address
+               AND to_address ~ '${WALLET_ADDRESS_REGEX}'
+               THEN to_address
+             ELSE NULL
+           END AS counterparty,
            0 AS incoming_tx_count,
            1 AS outgoing_tx_count,
            0::numeric AS incoming_volume,
            amount_normalized AS outgoing_volume,
            timestamp
          FROM scoped_transactions
+         WHERE event_kind IN ('transfer', 'burn')
+           AND from_address ~ '${WALLET_ADDRESS_REGEX}'
        )
        INSERT INTO wallet_daily_activity (
          token_symbol,
@@ -263,6 +479,7 @@ export async function refreshTokenAnalyticsForDate(
          WHERE token_symbol = $1
            AND timestamp >= ($2::date)::timestamp
            AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
+           AND COALESCE(event_kind, 'transfer') = 'transfer'
        )
        SELECT
          $1,
@@ -291,16 +508,19 @@ export async function refreshTokenAnalyticsForDate(
          ),
          (SELECT COUNT(*) FROM scoped_transactions),
          (SELECT COALESCE(SUM(amount_normalized), 0::numeric) FROM scoped_transactions),
-         (
-           SELECT COALESCE(current_supply_normalized::numeric, 0::numeric)
-           FROM token_metadata
-           WHERE token_symbol = $1
+         COALESCE(
+           (
+             SELECT current_supply_normalized::numeric
+             FROM token_metadata
+             WHERE token_symbol = $1
+           ),
+           0::numeric
          ),
          (
            SELECT COALESCE(
              CASE
                WHEN MAX(balance_total) > 0
-                 THEN (SUM(CASE WHEN rank_desc <= 10 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric
+                 THEN LEAST(100::numeric, GREATEST(0::numeric, (SUM(CASE WHEN rank_desc <= 10 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric))
                ELSE 0::numeric
              END,
              0::numeric
@@ -311,7 +531,7 @@ export async function refreshTokenAnalyticsForDate(
            SELECT COALESCE(
              CASE
                WHEN MAX(balance_total) > 0
-                 THEN (SUM(CASE WHEN rank_desc <= 50 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric
+                 THEN LEAST(100::numeric, GREATEST(0::numeric, (SUM(CASE WHEN rank_desc <= 50 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric))
                ELSE 0::numeric
              END,
              0::numeric
@@ -322,7 +542,7 @@ export async function refreshTokenAnalyticsForDate(
            SELECT COALESCE(
              CASE
                WHEN MAX(balance_total) > 0
-                 THEN (MAX(CASE WHEN rank_desc = 1 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric
+                 THEN LEAST(100::numeric, GREATEST(0::numeric, (MAX(CASE WHEN rank_desc = 1 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric))
                ELSE 0::numeric
              END,
              0::numeric
@@ -332,10 +552,14 @@ export async function refreshTokenAnalyticsForDate(
          (
            SELECT COALESCE(
              CASE
-               WHEN MAX(holder_total) > 0 AND MAX(balance_total) > 0
-                 THEN (
-                   (2::numeric * SUM(rank_asc * balance_normalized) / (MAX(holder_total) * MAX(balance_total)))
-                   - ((MAX(holder_total) + 1)::numeric / MAX(holder_total))
+               WHEN MAX(holder_total) > 1 AND MAX(balance_total) > 0
+                 THEN LEAST(
+                   1::numeric,
+                   GREATEST(
+                     0::numeric,
+                     (2::numeric * SUM(rank_asc * balance_normalized) / (MAX(holder_total) * MAX(balance_total)))
+                     - ((MAX(holder_total) + 1)::numeric / MAX(holder_total))
+                   )
                  )
                ELSE 0::numeric
              END,
@@ -423,69 +647,123 @@ export async function getTokenTopMovers(
   );
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 20)));
   const result = await databasePool.query(
-    `WITH latest_date AS (
-       SELECT MAX(bucket_date) AS value
-       FROM wallet_daily_balances
+    `WITH latest_window AS (
+       SELECT MAX(timestamp) AS latest_ts
+       FROM transactions
        WHERE token_symbol = $1
      ),
-     baseline_target AS (
-       SELECT (value - ($2::text || ' days')::interval)::date AS value
-       FROM latest_date
-       WHERE value IS NOT NULL
+     window_bounds AS (
+       SELECT
+         latest_ts,
+         latest_ts - ($2::text || ' days')::interval AS baseline_ts
+       FROM latest_window
+       WHERE latest_ts IS NOT NULL
      ),
-     baseline_date AS (
-       SELECT COALESCE(
-         (
-           SELECT MAX(bucket_date)
-           FROM wallet_daily_balances
-           WHERE token_symbol = $1
-             AND bucket_date <= (SELECT value FROM baseline_target)
-         ),
-         (
-           SELECT MIN(bucket_date)
-           FROM wallet_daily_balances
-           WHERE token_symbol = $1
-             AND bucket_date < (SELECT value FROM latest_date)
-         )
-       ) AS value
+     scoped_transactions AS (
+       SELECT
+         t.from_address,
+         t.to_address,
+         COALESCE(t.event_kind, 'transfer') AS event_kind,
+         COALESCE(t.amount_normalized, 0::numeric) AS amount_normalized
+       FROM transactions t
+       CROSS JOIN window_bounds wb
+       WHERE t.token_symbol = $1
+         AND t.timestamp > wb.baseline_ts
+         AND t.timestamp <= wb.latest_ts
      ),
-     latest_balances AS (
-       SELECT address, COALESCE(balance_normalized, 0::numeric) AS balance
-       FROM wallet_daily_balances
-       WHERE token_symbol = $1
-         AND bucket_date = (SELECT value FROM latest_date)
+     window_deltas AS (
+       SELECT
+         address,
+         SUM(delta) AS raw_delta
+       FROM (
+         SELECT
+           to_address AS address,
+           amount_normalized AS delta
+         FROM scoped_transactions
+         WHERE to_address ~ '${WALLET_ADDRESS_REGEX}'
+           AND (
+             event_kind = 'mint'
+             OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+           )
+         UNION ALL
+         SELECT
+           from_address AS address,
+           -amount_normalized AS delta
+         FROM scoped_transactions
+         WHERE from_address ~ '${WALLET_ADDRESS_REGEX}'
+           AND (
+             event_kind = 'burn'
+             OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+           )
+       ) deltas
+       GROUP BY address
+       HAVING SUM(delta) <> 0::numeric
      ),
-     baseline_balances AS (
-       SELECT address, COALESCE(balance_normalized, 0::numeric) AS balance
-       FROM wallet_daily_balances
-       WHERE token_symbol = $1
-         AND bucket_date = (SELECT value FROM baseline_date)
+     reconciled AS (
+       SELECT
+         w.address,
+         n.label,
+         n.label_type,
+         n.label_source,
+         n.label_confidence,
+         wb.latest_ts,
+         wb.baseline_ts,
+         GREATEST(
+           0::numeric,
+           COALESCE(
+             n.balance_normalized,
+             CASE WHEN w.raw_delta > 0::numeric THEN w.raw_delta ELSE 0::numeric END
+           )
+         ) AS latest_balance,
+         CASE
+           WHEN n.balance_normalized IS NOT NULL
+             AND w.raw_delta > GREATEST(0::numeric, n.balance_normalized)
+             THEN GREATEST(0::numeric, n.balance_normalized)
+           ELSE w.raw_delta
+         END AS delta_balance
+       FROM window_deltas w
+       CROSS JOIN window_bounds wb
+       LEFT JOIN nodes n
+         ON n.token_symbol = $1
+        AND n.address = w.address
+     ),
+     with_baseline AS (
+       SELECT
+         address,
+         label,
+         label_type,
+         label_source,
+         label_confidence,
+         (latest_ts AT TIME ZONE 'UTC')::date::text AS latest_date,
+         (baseline_ts AT TIME ZONE 'UTC')::date::text AS baseline_date,
+         latest_balance,
+         GREATEST(0::numeric, latest_balance - delta_balance) AS baseline_balance,
+         delta_balance
+       FROM reconciled
+       WHERE delta_balance <> 0::numeric
      )
      SELECT
        $1 AS token_symbol,
-       COALESCE(l.address, b.address) AS address,
-       (SELECT value::text FROM latest_date) AS latest_date,
-       (SELECT value::text FROM baseline_date) AS baseline_date,
-       COALESCE(l.balance, 0::numeric) AS latest_balance,
-       COALESCE(b.balance, 0::numeric) AS baseline_balance,
-       COALESCE(l.balance, 0::numeric) - COALESCE(b.balance, 0::numeric) AS delta_balance,
+       address,
+       label,
+       label_type,
+       label_source,
+       label_confidence,
+       latest_date,
+       baseline_date,
+       latest_balance,
+       baseline_balance,
+       delta_balance,
        CASE
-         WHEN COALESCE(b.balance, 0::numeric) > 0
-           THEN ((COALESCE(l.balance, 0::numeric) - COALESCE(b.balance, 0::numeric)) / b.balance) * 100::numeric
-         WHEN COALESCE(b.balance, 0::numeric) = 0 AND COALESCE(l.balance, 0::numeric) > 0
-           THEN 100::numeric
-         ELSE 0::numeric
+         WHEN baseline_balance > 0::numeric
+           THEN (delta_balance / baseline_balance) * 100::numeric
+         ELSE NULL
        END AS delta_pct
-     FROM latest_balances l
-     FULL OUTER JOIN baseline_balances b
-       ON b.address = l.address
-     WHERE (SELECT value FROM baseline_date) IS NOT NULL
-     AND COALESCE(l.address, b.address) ~ '^[PS][a-zA-Z0-9]{20,}$'
-       AND (COALESCE(l.balance, 0::numeric) > 0::numeric
-        OR COALESCE(b.balance, 0::numeric) > 0::numeric
-       )
-     ORDER BY ABS(COALESCE(l.balance, 0::numeric) - COALESCE(b.balance, 0::numeric)) DESC,
-              COALESCE(l.address, b.address) ASC
+     FROM with_baseline
+     WHERE latest_balance > 0::numeric
+        OR baseline_balance > 0::numeric
+     ORDER BY ABS(delta_balance) DESC,
+              address ASC
      LIMIT $3`,
     [tokenSymbol, safeWindowDays, safeLimit],
   );

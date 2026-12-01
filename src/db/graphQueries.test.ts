@@ -1,0 +1,219 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { databasePool } from "./connection";
+import { findAddressPaths, getFullTokenGraph } from "./graphQueries";
+
+const transfers: Array<[string, string]> = [
+  ["S", "A"],
+  ["A", "T"],
+  ["S", "C"],
+  // Wrong-way links between S and T must never produce a path.
+  ["B", "S"],
+  ["T", "B"],
+];
+const pairStats: Record<string, { volume: number; count: number }> = {
+  "S->A": { volume: 5, count: 2 },
+  "A->T": { volume: 1000, count: 50_001 },
+};
+
+function rowsResult(rows: Record<string, unknown>[]) {
+  return { command: "SELECT", oid: 0, rowCount: rows.length, fields: [], rows };
+}
+
+test("findAddressPaths returns directed paths with per-hop transfers", async (t) => {
+  const calls: Array<{ text: string; values: unknown[] }> = [];
+  t.mock.method(databasePool, "query", (async (text: string, values: unknown[]) => {
+    calls.push({ text, values });
+    if (text.includes("e.from_address = ac.address")) {
+      const frontier = values[1] as string[];
+      return rowsResult(
+        transfers
+          .filter(([from]) => frontier.includes(from))
+          .map(([from, to]) => ({ from_address: from, to_address: to, total_volume: 1 })),
+      );
+    }
+    if (text.includes("e.from_address = ac.counterparty")) {
+      const frontier = values[1] as string[];
+      return rowsResult(
+        transfers
+          .filter(([, to]) => frontier.includes(to))
+          .map(([from, to]) => ({ from_address: from, to_address: to, total_volume: 1 })),
+      );
+    }
+    if (text.includes("AS transaction_count")) {
+      const froms = values[1] as string[];
+      const tos = values[2] as string[];
+      return rowsResult(
+        froms.map((from, index) => {
+          const stats = pairStats[`${from}->${tos[index]}`];
+          return {
+            from_address: from,
+            to_address: tos[index],
+            total_volume: String(stats.volume),
+            transaction_count: String(Math.min(stats.count, Number(values[3]))),
+          };
+        }),
+      );
+    }
+    if (text.includes("unnest") && text.includes("public.transactions")) {
+      return rowsResult(
+        (values[1] as string[]).map((from, index) => ({
+          from_address: from,
+          to_address: (values[2] as string[])[index],
+          tx_hash: "TX_SMALL",
+          event_index: 0,
+          amount_normalized: "2.5",
+          timestamp: new Date("2024-01-02T03:04:05Z"),
+          block_height: "10",
+        })),
+      );
+    }
+    if (text.includes("t.from_address = $2")) {
+      return rowsResult([
+        {
+          tx_hash: "TX_BUSY",
+          event_index: 3,
+          amount_normalized: "7",
+          timestamp: new Date("2024-02-01T00:00:00Z"),
+          block_height: "20",
+        },
+      ]);
+    }
+    throw new Error(`unexpected query: ${text}`);
+  }) as never);
+
+  const result = await findAddressPaths({
+    tokenSymbol: "SOUL",
+    fromAddress: "S",
+    toAddress: "T",
+    maxHops: 8,
+    pathLimit: 20,
+  });
+
+  assert.deepEqual(result, {
+    totalPaths: 1,
+    truncated: false,
+    items: [
+      {
+        nodePath: ["S", "A", "T"],
+        hopCount: 2,
+        totalVolume: 1005,
+        bottleneckVolume: 5,
+        hops: [
+          {
+            fromAddress: "S",
+            toAddress: "A",
+            totalVolume: 5,
+            transactionCount: 2,
+            transactionCountCapped: false,
+            transactions: [
+              {
+                txHash: "TX_SMALL",
+                eventIndex: 0,
+                amount: 2.5,
+                timestamp: "2024-01-02T03:04:05.000Z",
+                blockHeight: 10,
+              },
+            ],
+          },
+          {
+            fromAddress: "A",
+            toAddress: "T",
+            totalVolume: 1000,
+            transactionCount: 50_000,
+            transactionCountCapped: true,
+            transactions: [
+              {
+                txHash: "TX_BUSY",
+                eventIndex: 3,
+                amount: 7,
+                timestamp: "2024-02-01T00:00:00.000Z",
+                blockHeight: 20,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  // Discovery stops once the backward search from T reaches the source.
+  const frontierCalls = calls.filter((call) => call.text.includes("address_connections"));
+  assert.deepEqual(
+    frontierCalls.map((call) => call.values[1]),
+    [["S"], ["T"], ["A"]],
+  );
+  assert.ok(
+    calls.some(
+      (call) =>
+        call.text.includes("t.from_address = $2") &&
+        call.values[1] === "A" &&
+        call.values[2] === "T",
+    ),
+  );
+});
+
+test("getFullTokenGraph in max mode reads aggregated address_connections and falls back when empty", async (t) => {
+  const seenSql: string[] = [];
+  let emptyConnections = false;
+
+  t.mock.method(databasePool, "query", (async (text: string) => {
+    seenSql.push(text);
+    if (text.includes("FROM public.address_connections")) {
+      return rowsResult(
+        emptyConnections
+          ? []
+          : [
+              {
+                from_address: "PA",
+                to_address: "PB",
+                amount_normalized: "420.5",
+                transaction_count: "14",
+              },
+            ],
+      );
+    }
+    if (text.includes("GROUP BY token_symbol, from_address, to_address")) {
+      return rowsResult([
+        {
+          from_address: "PA",
+          to_address: "PC",
+          amount_normalized: "99",
+          transaction_count: "3",
+        },
+      ]);
+    }
+    if (text.includes("FROM public.nodes")) {
+      return rowsResult([
+        {
+          address: "PA",
+          token_symbol: "KCAL",
+          balance: "100",
+          balance_normalized: "100",
+          label: "Hub",
+          label_type: "hub",
+          label_source: "heuristic_rubric_v2",
+          label_confidence: "0.95",
+          metadata: null,
+        },
+      ]);
+    }
+    throw new Error(`unexpected query: ${text}`);
+  }) as never);
+
+  const primary = await getFullTokenGraph("KCAL", { edgeLimit: 0 });
+  assert.equal(primary.edges.length, 1);
+  assert.equal(primary.edges[0].id, "PA->PB");
+  assert.deepEqual(primary.edges[0].metadata, {
+    aggregated: true,
+    transactionCount: 14,
+  });
+  assert.equal(primary.nodes[0].labelType, "hub");
+  assert.ok(seenSql.some((s) => s.includes("address <= counterparty")));
+
+  emptyConnections = true;
+  const fallback = await getFullTokenGraph("KCAL", { edgeLimit: 0 });
+  assert.equal(fallback.edges.length, 1);
+  assert.equal(fallback.edges[0].id, "PA->PC");
+  assert.equal(fallback.edges[0].metadata?.transactionCount, 3);
+});

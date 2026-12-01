@@ -46,6 +46,8 @@ export const DEFAULT_COINGECKO_IDS: Record<string, string> = {
   KCAL: "phantasma-energy",
 };
 
+const SATURN_SYMBOL_PATTERN = /^[A-Z0-9._-]{1,24}$/;
+
 function toFiniteNumber(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
   const numeric = Number(value);
@@ -133,6 +135,56 @@ export function parseSaturnxQuote(
   };
 }
 
+/**
+ * Extracts confirmed, tradable token symbols from a SaturnX token list payload.
+ */
+export function parseSaturnxListedTokens(payload: unknown): string[] {
+  const root = asRecord(payload);
+  const dataRecord = asRecord(root?.data);
+  const collection = Array.isArray(payload)
+    ? payload
+    : Array.isArray(root?.data)
+      ? root.data
+      : Array.isArray(dataRecord?.tokens)
+        ? dataRecord.tokens
+        : Array.isArray(root?.tokens)
+          ? root.tokens
+          : Array.isArray(root?.items)
+            ? root.items
+            : [];
+
+  const seen = new Set<string>();
+  const symbols: string[] = [];
+
+  for (const item of collection) {
+    const record = asRecord(item);
+    if (!record) continue;
+    if (
+      record.tradable === false ||
+      record.isTradable === false ||
+      record.active === false ||
+      record.delisted === true
+    ) {
+      continue;
+    }
+    if (
+      (typeof record.poolCount === "number" && record.poolCount <= 0) ||
+      (Array.isArray(record.pools) && record.pools.length === 0)
+    ) {
+      continue;
+    }
+
+    const symbol = readSymbol(record);
+    if (!symbol || !SATURN_SYMBOL_PATTERN.test(symbol) || seen.has(symbol)) {
+      continue;
+    }
+    seen.add(symbol);
+    symbols.push(symbol);
+  }
+
+  return symbols;
+}
+
 export function parseExplorerQuote(
   payload: unknown,
   tokenSymbol: string,
@@ -205,6 +257,15 @@ export function createTokenPriceService(
 
   const cache = new Map<string, CacheEntry>();
   const inFlight = new Map<string, Promise<TokenPriceQuote>>();
+  const listedFreshTtlMs = 15 * 60_000;
+  const listedFailureTtlMs = 2 * 60_000;
+  let listedTokensCache: {
+    symbols: string[];
+    expiresAt: number;
+    lastGood: string[];
+    lastGoodAt: number;
+  } | null = null;
+  let listedTokensInFlight: Promise<string[]> | null = null;
 
   async function fetchJson(url: string): Promise<unknown> {
     const response = await fetchImpl(url, {
@@ -336,5 +397,59 @@ export function createTokenPriceService(
     return request;
   }
 
-  return { getQuote, clear: () => cache.clear() };
+  async function refreshSaturnListedTokens(): Promise<string[]> {
+    const fetchedAtMs = now();
+    const previous = listedTokensCache;
+
+    let fetched: string[] = [];
+    try {
+      const payload = await fetchJson(
+        `${saturnxBaseUrl}?network=${encodeURIComponent(saturnxNetwork)}`,
+      );
+      fetched = parseSaturnxListedTokens(payload);
+    } catch {
+      fetched = [];
+    }
+
+    const succeeded = fetched.length > 0;
+    const resolvedSymbols = succeeded
+      ? fetched
+      : previous?.lastGood.length &&
+          fetchedAtMs - previous.lastGoodAt <= staleMaxMs
+        ? previous.lastGood
+        : [];
+
+    listedTokensCache = {
+      symbols: resolvedSymbols,
+      expiresAt: fetchedAtMs + (succeeded ? listedFreshTtlMs : listedFailureTtlMs),
+      lastGood: succeeded ? fetched : (previous?.lastGood ?? []),
+      lastGoodAt: succeeded ? fetchedAtMs : (previous?.lastGoodAt ?? 0),
+    };
+
+    return resolvedSymbols;
+  }
+
+  async function getSaturnListedTokens(): Promise<string[]> {
+    if (listedTokensCache && listedTokensCache.expiresAt > now()) {
+      return listedTokensCache.symbols;
+    }
+
+    if (listedTokensInFlight) return listedTokensInFlight;
+
+    const request = refreshSaturnListedTokens().finally(() => {
+      listedTokensInFlight = null;
+    });
+    listedTokensInFlight = request;
+    return request;
+  }
+
+  return {
+    getQuote,
+    getSaturnListedTokens,
+    clear: () => {
+      cache.clear();
+      listedTokensCache = null;
+      listedTokensInFlight = null;
+    },
+  };
 }

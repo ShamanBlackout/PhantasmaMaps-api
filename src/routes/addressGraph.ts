@@ -264,7 +264,7 @@ export function registerAddressGraphRoutes(
     async (request: Request, response: Response) => {
       try {
         const tokenSymbol = String(request.query.token ?? "").trim();
-        const address = String(request.params.address);
+        const address = String(request.params.address).trim();
         if (!tokenSymbol) {
           throw new ApiError(
             400,
@@ -370,22 +370,12 @@ export function registerAddressGraphRoutes(
           1,
           100,
         );
-        const stopAtTerminalsRaw = String(
-          request.query.stopAtTerminals ?? "true",
-        )
-          .trim()
-          .toLowerCase();
-        const stopAtTerminals = !["false", "0", "no", "off"].includes(
-          stopAtTerminalsRaw,
-        );
-
-        const items = await deps.findAddressPathsImpl({
+        const result = await deps.findAddressPathsImpl({
           tokenSymbol,
           fromAddress,
           toAddress,
           maxHops,
           pathLimit,
-          stopAtTerminals,
         });
 
         sendSuccess(request, response, {
@@ -394,9 +384,9 @@ export function registerAddressGraphRoutes(
           toAddress,
           maxHops,
           limit: pathLimit,
-          stopAtTerminals,
-          totalPaths: items.length,
-          items,
+          totalPaths: result.totalPaths,
+          truncated: result.truncated,
+          items: result.items,
         });
       } catch (error: unknown) {
         handleRouteError(response, error);

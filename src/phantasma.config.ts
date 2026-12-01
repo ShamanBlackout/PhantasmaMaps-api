@@ -120,6 +120,35 @@ export const apiConfig = {
     "PHANTASMA_TOKEN_GRAPH_MAX_EDGES",
     1200,
   ),
+  reconcileMaxNodes: readPositiveNumber(
+    "PHANTASMA_GRAPH_RECONCILE_MAX_NODES",
+    50,
+  ),
+  reconcileConcurrency: readPositiveNumber(
+    "PHANTASMA_GRAPH_RECONCILE_CONCURRENCY",
+    8,
+  ),
+  reconcileCacheTtlMs: readPositiveNumber(
+    "PHANTASMA_GRAPH_RECONCILE_CACHE_TTL_MS",
+    30_000,
+  ),
+  traceMaxDurationMs: readPositiveNumber(
+    "PHANTASMA_TRACE_MAX_DURATION_MS",
+    250,
+  ),
+  rateLimitEnabled: readBoolean("PHANTASMA_API_RATE_LIMIT_ENABLED", true),
+  rateLimitWindowMs: readPositiveNumber(
+    "PHANTASMA_API_RATE_LIMIT_WINDOW_MS",
+    60_000,
+  ),
+  rateLimitStandardMax: readPositiveNumber(
+    "PHANTASMA_API_RATE_LIMIT_STANDARD_MAX",
+    180,
+  ),
+  rateLimitHeavyMax: readPositiveNumber(
+    "PHANTASMA_API_RATE_LIMIT_HEAVY_MAX",
+    30,
+  ),
   cacheServeStale: readBoolean("PHANTASMA_API_CACHE_SERVE_STALE", true),
   cacheStaleMaxMs: readPositiveNumber(
     "PHANTASMA_API_CACHE_STALE_MAX_MS",

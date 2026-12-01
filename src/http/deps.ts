@@ -1,12 +1,15 @@
 import type { Request, Response, NextFunction } from "express";
 import {
+  databasePool,
   getBlockSyncClaimsView,
   getTransactionsPage,
   closeDatabasePool,
   testDatabaseConnection,
   getSyncStates,
   getAvailableTokens,
+  getAvailableTokenIconSymbols,
   getTokenMetadata,
+  getTokenIcon,
   getAddressSubgraph,
   getAddressConnections,
   getPrecomputedApiView,
@@ -19,6 +22,8 @@ import {
   getTokenDailyMetrics,
   getTokenTopMovers,
   getLabeledNodes,
+  searchTokenHolders,
+  getWalletSummaries,
 } from "../database";
 import {
   type TokenPriceQuote,
@@ -27,7 +32,7 @@ import {
 } from "../priceService";
 import { apiConfig } from "../phantasma.config";
 import { createPhantasmaRpcClient } from "../rpcClient";
-import { cacheMiddleware } from "../responseCache";
+import { cacheMiddleware, getCacheStats } from "../responseCache";
 
 type CacheMiddleware = (
   cacheKey: string,
@@ -64,14 +69,7 @@ export type ApiServerDeps = {
     viewKey: string,
   ) => Promise<Record<string, unknown> | null>;
   refreshTokenPrecomputedViewsImpl: (tokenSymbol: string) => Promise<void>;
-  findAddressPathsImpl: (options: {
-    tokenSymbol: string;
-    fromAddress: string;
-    toAddress: string;
-    maxHops: number;
-    pathLimit: number;
-    stopAtTerminals?: boolean;
-  }) => Promise<unknown[]>;
+  findAddressPathsImpl: typeof findAddressPaths;
   getTopHoldersImpl: (tokenSymbol: string, limit: number) => Promise<unknown>;
   getFullTokenGraphImpl: (
     tokenSymbol: string,
@@ -109,6 +107,18 @@ export type ApiServerDeps = {
     pageSize: number;
   }) => Promise<unknown>;
   getTokenPriceImpl?: (tokenSymbol: string) => Promise<TokenPriceQuote>;
+  getSaturnListedTokensImpl?: () => Promise<string[]>;
+  getAvailableTokenIconSymbolsImpl?: () => Promise<string[]>;
+  getTokenIconImpl?: (tokenSymbol: string) => Promise<string | null>;
+  searchTokenHoldersImpl?: typeof searchTokenHolders;
+  getWalletSummariesImpl?: typeof getWalletSummaries;
+  getCacheStatsImpl?: typeof getCacheStats;
+  getPoolStatsImpl?: () => {
+    totalCount: number;
+    idleCount: number;
+    waitingCount: number;
+  };
+  rateLimitEnabled?: boolean;
 };
 
 export const tokenPriceService = createTokenPriceService({
@@ -143,4 +153,15 @@ export const defaultDeps: ApiServerDeps = {
   getTokenTopMoversImpl: getTokenTopMovers,
   getLabeledNodesImpl: getLabeledNodes,
   getTokenPriceImpl: tokenPriceService.getQuote,
+  getSaturnListedTokensImpl: tokenPriceService.getSaturnListedTokens,
+  getAvailableTokenIconSymbolsImpl: getAvailableTokenIconSymbols,
+  getTokenIconImpl: getTokenIcon,
+  searchTokenHoldersImpl: searchTokenHolders,
+  getWalletSummariesImpl: getWalletSummaries,
+  getCacheStatsImpl: getCacheStats,
+  getPoolStatsImpl: () => ({
+    totalCount: databasePool.totalCount,
+    idleCount: databasePool.idleCount,
+    waitingCount: databasePool.waitingCount,
+  }),
 };

@@ -13,6 +13,44 @@ import {
 import { handleRouteError, sendSuccess } from "../http/responses";
 import { buildTokenStagedCacheKey } from "../http/cacheKeys";
 import { ApiError } from "../http/apiError";
+import { SimpleCache } from "../responseCache";
+
+const rpcAccountCacheByClient = new WeakMap<object, SimpleCache<unknown>>();
+
+function getAccountCacheForClient(
+  rpcClient: ApiServerDeps["rpcClient"],
+): SimpleCache<unknown> {
+  let cache = rpcAccountCacheByClient.get(rpcClient);
+  if (!cache) {
+    cache = new SimpleCache<unknown>(1_000);
+    rpcAccountCacheByClient.set(rpcClient, cache);
+  }
+  return cache;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      if (currentIndex >= items.length) {
+        return;
+      }
+      results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
 
 function addIntegerStrings(left: unknown, right: unknown): string {
   const leftValue = BigInt(String(left ?? "0"));
@@ -148,26 +186,51 @@ async function reconcileTokenGraphWithLiveBalances(
     0,
     Math.floor(Number(metadataRecord?.decimals ?? 0) || 0),
   );
+  const accountCache = getAccountCacheForClient(deps.rpcClient);
+  const maxNodesToReconcile = Math.max(1, apiConfig.reconcileMaxNodes);
 
-  const refreshedNodes = await Promise.all(
-    nodes.map(async (node) => {
+  // Prioritize the largest-balance nodes so reconciliation stays bounded.
+  const rankedIndices = nodes
+    .map((node, index) => ({
+      index,
+      balance:
+        readPositiveNumberFromUnknown(node.balanceNormalized) ??
+        readPositiveNumberFromUnknown(node.balance) ??
+        0,
+    }))
+    .sort((left, right) => right.balance - left.balance)
+    .slice(0, maxNodesToReconcile)
+    .map((entry) => entry.index);
+  const indicesToReconcile = new Set<number>(rankedIndices);
+  const refreshedNodes = [...nodes];
+
+  await mapWithConcurrency(
+    rankedIndices,
+    apiConfig.reconcileConcurrency,
+    async (nodeIndex) => {
+      const node = nodes[nodeIndex];
       const address = String(node.address ?? "").trim();
-      if (!address) {
-        return node;
+      if (!address || !indicesToReconcile.has(nodeIndex)) {
+        return;
       }
 
       try {
-        const account = await deps.rpcClient.getAccount(address);
+        const cacheKey = `account:${address}`;
+        let account = accountCache.get(cacheKey);
+        if (account === null) {
+          account = await deps.rpcClient.getAccount(address);
+          accountCache.set(cacheKey, account, apiConfig.reconcileCacheTtlMs);
+        }
         const liveBalanceRaw = readLiveTokenBalanceRaw(account, tokenSymbol);
-        return {
+        refreshedNodes[nodeIndex] = {
           ...node,
           balance: liveBalanceRaw,
           balanceNormalized: normalizeRawAmount(liveBalanceRaw, decimals),
         };
       } catch {
-        return node;
+        // Leave existing node snapshot intact if RPC lookup fails.
       }
-    }),
+    },
   );
 
   return {
@@ -285,7 +348,9 @@ export function registerTokenGraphRoutes(
     },
     async (request: Request, response: Response) => {
       try {
-        const tokenSymbol = String(request.params.tokenSymbol).trim();
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
         if (!isValidTokenSymbol(tokenSymbol)) {
           throw new ApiError(
             400,
@@ -374,7 +439,9 @@ export function registerTokenGraphRoutes(
     },
     async (request: Request, response: Response) => {
       try {
-        const tokenSymbol = String(request.params.tokenSymbol).trim();
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
         if (!isValidTokenSymbol(tokenSymbol)) {
           throw new ApiError(
             400,
@@ -420,7 +487,9 @@ export function registerTokenGraphRoutes(
     },
     async (request: Request, response: Response) => {
       try {
-        const tokenSymbol = String(request.params.tokenSymbol).trim();
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
         if (!isValidTokenSymbol(tokenSymbol)) {
           throw new ApiError(
             400,

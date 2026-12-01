@@ -19,6 +19,12 @@ type CacheLookupResult = {
   payload: string | null;
 };
 
+const SYNC_STATE_CACHE_TTL_MS = 5_000;
+const syncStateUpdatedAtCache = new Map<
+  string,
+  { updatedAtMs: number | null; expiresAt: number }
+>();
+
 let queryCacheTableMissingLogged = false;
 
 function logQueryCacheTableMissingOnce(): void {
@@ -114,21 +120,34 @@ export async function getCachedApiResponse(
 
     const tokenSymbol = parseTokenSymbolFromCacheKey(cacheKey);
     if (tokenSymbol) {
-      const tokenSyncStateResult = await queryReadWithRetry<{
-        updated_at: Date;
-      }>(
-        `SELECT updated_at
-           FROM public.sync_state
-          WHERE token_symbol = $1
-          LIMIT 1`,
-        [tokenSymbol],
-        "cache_freshness_token_sync_state",
-      );
+      const cachedSync = syncStateUpdatedAtCache.get(tokenSymbol);
+      let mainUpdatedAt: number | null = null;
 
-      if (tokenSyncStateResult.rows.length > 0) {
-        const mainUpdatedAt = new Date(
-          tokenSyncStateResult.rows[0].updated_at,
-        ).getTime();
+      if (cachedSync && now < cachedSync.expiresAt) {
+        mainUpdatedAt = cachedSync.updatedAtMs;
+      } else {
+        const tokenSyncStateResult = await queryReadWithRetry<{
+          updated_at: Date;
+        }>(
+          `SELECT updated_at
+             FROM public.sync_state
+            WHERE token_symbol = $1
+            LIMIT 1`,
+          [tokenSymbol],
+          "cache_freshness_token_sync_state",
+        );
+
+        mainUpdatedAt =
+          tokenSyncStateResult.rows.length > 0
+            ? new Date(tokenSyncStateResult.rows[0].updated_at).getTime()
+            : null;
+        syncStateUpdatedAtCache.set(tokenSymbol, {
+          updatedAtMs: mainUpdatedAt,
+          expiresAt: now + SYNC_STATE_CACHE_TTL_MS,
+        });
+      }
+
+      if (mainUpdatedAt !== null) {
         const cacheUpdatedAt = new Date(cacheRow.updated_at).getTime();
 
         if (

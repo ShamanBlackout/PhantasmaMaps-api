@@ -8,7 +8,9 @@ import compression from "compression";
 import type { Server } from "http";
 import { apiConfig } from "./phantasma.config";
 import { type ApiServerDeps, defaultDeps } from "./http/deps";
-import { getRequestId } from "./http/responses";
+import { ApiError } from "./http/apiError";
+import { getRequestId, handleRouteError } from "./http/responses";
+import { createRateLimiter } from "./http/rateLimit";
 import { registerSystemRoutes } from "./routes/system";
 import { registerTokenRoutes } from "./routes/tokens";
 import { registerAddressGraphRoutes } from "./routes/addressGraph";
@@ -37,6 +39,19 @@ export function createApiApp(deps: ApiServerDeps = defaultDeps) {
     }),
   );
 
+  app.use((_request: Request, response: Response, next: NextFunction) => {
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    response.setHeader("X-Frame-Options", "DENY");
+    if (process.env.NODE_ENV === "production") {
+      response.setHeader(
+        "Strict-Transport-Security",
+        "max-age=31536000; includeSubDomains",
+      );
+    }
+    next();
+  });
+
   app.use(
     compression({
       // Only compress responses larger than 1KB; small payloads have negligible gain
@@ -47,10 +62,69 @@ export function createApiApp(deps: ApiServerDeps = defaultDeps) {
   );
 
   app.use((request: Request, response: Response, next: NextFunction) => {
-    response.locals.requestId = getRequestId(request);
-    response.setHeader("X-Request-Id", response.locals.requestId);
+    const requestId = getRequestId(request);
+    const startedAt = performance.now();
+    response.locals.requestId = requestId;
+    response.setHeader("X-Request-Id", requestId);
+
+    const isTestProcess =
+      process.env.NODE_ENV === "test" ||
+      Boolean(process.env.NODE_TEST_CONTEXT) ||
+      process.execArgv.some((arg) => arg === "--test") ||
+      process.argv.some((arg) => arg === "--test");
+    const shouldLogAccess =
+      !isTestProcess && process.env.PHANTASMA_API_ACCESS_LOG !== "false";
+
+    if (shouldLogAccess) {
+      response.on("finish", () => {
+        const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+        const cacheStatus = response.getHeader("X-Cache") ?? null;
+        console.info(
+          JSON.stringify({
+            level: response.statusCode >= 500 ? "error" : "info",
+            event: "api_request",
+            timestamp: new Date().toISOString(),
+            requestId,
+            method: request.method,
+            path: request.path,
+            status: response.statusCode,
+            latencyMs,
+            cacheStatus,
+          }),
+        );
+      });
+    }
+
     next();
   });
+
+  const isTestProcess =
+    process.env.NODE_ENV === "test" ||
+    Boolean(process.env.NODE_TEST_CONTEXT) ||
+    process.execArgv.some((arg) => arg === "--test") ||
+    process.argv.some((arg) => arg === "--test");
+  const rateLimitActive =
+    deps.rateLimitEnabled ?? (apiConfig.rateLimitEnabled && !isTestProcess);
+
+  if (rateLimitActive) {
+    const standardLimiter = createRateLimiter({
+      windowMs: apiConfig.rateLimitWindowMs,
+      maxRequests: apiConfig.rateLimitStandardMax,
+      keyPrefix: "standard",
+      skip: (request) =>
+        request.path === "/live" || request.path === "/health",
+    });
+    const heavyLimiter = createRateLimiter({
+      windowMs: apiConfig.rateLimitWindowMs,
+      maxRequests: apiConfig.rateLimitHeavyMax,
+      keyPrefix: "heavy",
+    });
+
+    app.use(standardLimiter);
+    app.use("/trace/paths", heavyLimiter);
+    app.use("/graph/token/:tokenSymbol/max", heavyLimiter);
+    app.use("/transactions", heavyLimiter);
+  }
 
   registerSystemRoutes(app, deps);
   registerTokenRoutes(app, deps);
@@ -58,6 +132,29 @@ export function createApiApp(deps: ApiServerDeps = defaultDeps) {
   registerTokenGraphRoutes(app, deps);
   registerListRoutes(app, deps);
   registerAnalyticsRoutes(app, deps);
+
+  app.use((request: Request, response: Response) => {
+    handleRouteError(
+      response,
+      new ApiError(
+        404,
+        "INVALID_REQUEST",
+        `Route not found: ${request.method} ${request.path}`,
+        { method: request.method, path: request.path },
+      ),
+    );
+  });
+
+  app.use(
+    (
+      error: unknown,
+      _request: Request,
+      response: Response,
+      _next: NextFunction,
+    ) => {
+      handleRouteError(response, error);
+    },
+  );
 
   return app;
 }

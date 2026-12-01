@@ -1,7 +1,47 @@
-import { type PaginatedTransactionsResult } from "../phantasma.types";
+import {
+  type HolderSearchItem,
+  type PaginatedTransactionsResult,
+  type WalletSummaryItem,
+} from "../phantasma.types";
 import { apiConfig } from "../phantasma.config";
+import { ApiError } from "../http/apiError";
 import { databasePool, queryReadWithRetry } from "./connection";
 import { mapTransactionRow } from "./rowMappers";
+
+type TransactionCursor = {
+  blockHeight: number;
+  txHash: string;
+};
+
+function decodeTransactionCursor(rawCursor: string): TransactionCursor {
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(rawCursor, "base64url").toString("utf8"),
+    ) as Partial<TransactionCursor>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !Number.isFinite(Number(parsed.blockHeight)) ||
+      Number(parsed.blockHeight) < 0 ||
+      typeof parsed.txHash !== "string" ||
+      !parsed.txHash.trim()
+    ) {
+      throw new Error("Invalid cursor payload");
+    }
+    return {
+      blockHeight: Math.floor(Number(parsed.blockHeight)),
+      txHash: parsed.txHash.trim(),
+    };
+  } catch {
+    throw new ApiError(400, "PAGINATION_INVALID", "cursor query parameter is invalid", {
+      cursor: rawCursor,
+    });
+  }
+}
+
+function encodeTransactionCursor(cursor: TransactionCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
 
 export async function getTransactionsPage(options: {
   tokenSymbol?: string;
@@ -21,6 +61,7 @@ export async function getTransactionsPage(options: {
   sortDir?: "asc" | "desc";
   page: number;
   pageSize: number;
+  cursor?: string;
 }): Promise<PaginatedTransactionsResult> {
   const filters: string[] = [];
   const values: Array<string | number> = [];
@@ -119,18 +160,44 @@ export async function getTransactionsPage(options: {
   const offset = (page - 1) * pageSize;
   const appliedFilters: Record<string, unknown> = {};
   const normalizedSortDir = options.sortDir === "asc" ? "ASC" : "DESC";
-  const orderByClause =
-    options.sortBy === "amount"
-      ? `SUM(amount_normalized) ${normalizedSortDir}, block_height DESC, tx_hash ASC`
-      : options.sortBy === "usd"
-        ? `(SUM(amount_normalized) * ${
-            options.usdRateNow !== undefined
-              ? `${Number(options.usdRateNow)}`
-              : "1"
-          }::numeric) ${normalizedSortDir}, block_height DESC, tx_hash ASC`
-        : options.sortBy === "time"
-          ? `block_height ${normalizedSortDir}, tx_hash ASC`
-          : "block_height DESC, tx_hash ASC";
+  const canUseCursor =
+    Boolean(options.cursor) && (!options.sortBy || options.sortBy === "time");
+  const decodedCursor = canUseCursor
+    ? decodeTransactionCursor(String(options.cursor))
+    : null;
+  if (decodedCursor) {
+    values.push(decodedCursor.blockHeight, decodedCursor.txHash);
+    const heightParam = `$${values.length - 1}`;
+    const hashParam = `$${values.length}`;
+    if (options.sortBy === "time" && normalizedSortDir === "ASC") {
+      filters.push(
+        `(block_height > ${heightParam} OR (block_height = ${heightParam} AND tx_hash > ${hashParam}))`,
+      );
+    } else {
+      filters.push(
+        `(block_height < ${heightParam} OR (block_height = ${heightParam} AND tx_hash > ${hashParam}))`,
+      );
+    }
+  }
+  const effectiveWhereClause = filters.length
+    ? `WHERE ${filters.join(" AND ")}`
+    : "";
+
+  let orderByClause: string;
+  if (options.sortBy === "amount") {
+    orderByClause = `SUM(amount_normalized) ${normalizedSortDir}, block_height DESC, tx_hash ASC`;
+  } else if (options.sortBy === "usd") {
+    const safeUsdRate =
+      options.usdRateNow !== undefined && Number.isFinite(options.usdRateNow)
+        ? options.usdRateNow
+        : 1;
+    values.push(safeUsdRate);
+    orderByClause = `(SUM(amount_normalized) * $${values.length}::numeric) ${normalizedSortDir}, block_height DESC, tx_hash ASC`;
+  } else if (options.sortBy === "time") {
+    orderByClause = `block_height ${normalizedSortDir}, tx_hash ASC`;
+  } else {
+    orderByClause = "block_height DESC, tx_hash ASC";
+  }
 
   if (options.tokenSymbol) {
     appliedFilters.token = options.tokenSymbol;
@@ -195,7 +262,9 @@ export async function getTransactionsPage(options: {
 
   // Combine count and data queries into a single query using window function
   // This reduces database round trips by 50% for this endpoint
-  values.push(pageSize, offset);
+  const effectiveLimit = canUseCursor ? pageSize + 1 : pageSize;
+  const effectiveOffset = canUseCursor ? 0 : offset;
+  values.push(effectiveLimit, effectiveOffset);
   const result = await queryReadWithRetry<{
     id: string;
     tx_hash: string;
@@ -234,7 +303,7 @@ export async function getTransactionsPage(options: {
             END AS metadata,
             COUNT(*) OVER () AS total
       FROM public.transactions
-       ${whereClause}
+       ${effectiveWhereClause}
       GROUP BY ${groupByClause}
       ORDER BY ${orderByClause}
       LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -242,8 +311,21 @@ export async function getTransactionsPage(options: {
     "get_transactions_page",
   );
 
+  const hasMore = canUseCursor ? result.rows.length > pageSize : undefined;
+  const pageRows = canUseCursor
+    ? result.rows.slice(0, pageSize)
+    : result.rows;
+  const lastRow = pageRows[pageRows.length - 1];
+  const nextCursor =
+    canUseCursor && hasMore && lastRow
+      ? encodeTransactionCursor({
+          blockHeight: Number(lastRow.block_height),
+          txHash: String(lastRow.tx_hash),
+        })
+      : null;
+
   let total = result.rows.length > 0 ? Number(result.rows[0].total) : 0;
-  if (result.rows.length === 0 && offset > 0) {
+  if (!canUseCursor && result.rows.length === 0 && offset > 0) {
     // A window count has no row to carry the total on an out-of-range page.
     const countResult = await queryReadWithRetry<{ total: string }>(
       `SELECT COUNT(*) AS total
@@ -252,7 +334,7 @@ export async function getTransactionsPage(options: {
            ${whereClause}
            GROUP BY ${groupByClause}
          ) grouped_transactions`,
-      values.slice(0, -2),
+      values.slice(0, -2 - (options.sortBy === "usd" ? 1 : 0)),
       "get_transactions_page_total",
     );
     total = Number(countResult.rows[0].total);
@@ -262,8 +344,9 @@ export async function getTransactionsPage(options: {
     page,
     pageSize,
     total,
+    ...(canUseCursor ? { nextCursor, hasMore } : {}),
     appliedFilters,
-    items: result.rows.map(mapTransactionRow),
+    items: pageRows.map(mapTransactionRow),
   };
 }
 
@@ -276,6 +359,7 @@ export async function getLabeledNodes(options: {
   maxConfidence?: number;
   updatedSince?: Date;
   windowDays?: number;
+  excludeNormal?: boolean;
   page: number;
   pageSize: number;
 }): Promise<{
@@ -289,6 +373,13 @@ export async function getLabeledNodes(options: {
   const values: Array<string | number> = [];
   const appliedFilters: Record<string, unknown> = {};
 
+  if (options.excludeNormal) {
+    filters.push(
+      "COALESCE(n.label_type, LOWER(COALESCE(n.label, ''))) <> 'normal'",
+    );
+    appliedFilters.excludeNormal = true;
+  }
+
   if (options.tokenSymbol) {
     values.push(options.tokenSymbol);
     filters.push(`n.token_symbol = $${values.length}`);
@@ -297,13 +388,13 @@ export async function getLabeledNodes(options: {
 
   if (options.label) {
     values.push(options.label);
-    filters.push(`n.label = $${values.length}`);
+    filters.push(`LOWER(n.label) = LOWER($${values.length})`);
     appliedFilters.label = options.label;
   }
 
   if (options.labelType) {
     values.push(options.labelType);
-    filters.push(`n.label_type = $${values.length}`);
+    filters.push(`LOWER(n.label_type) = LOWER($${values.length})`);
     appliedFilters.labelType = options.labelType;
   }
 
@@ -501,4 +592,146 @@ export async function getLabeledNodes(options: {
             },
     })),
   };
+}
+
+
+export async function searchTokenHolders(options: {
+  tokenSymbol: string;
+  query: string;
+  limit: number;
+}): Promise<HolderSearchItem[]> {
+  const safeLimit = Math.max(1, Math.min(25, Math.floor(options.limit || 10)));
+  const trimmedQuery = options.query.trim();
+  const containsPattern = `%${trimmedQuery}%`;
+  const prefixPattern = `${trimmedQuery}%`;
+
+  const result = await queryReadWithRetry<{
+    address: string;
+    token_symbol: string;
+    label: string | null;
+    label_type: string | null;
+    balance_normalized: string | null;
+  }>(
+    `SELECT address,
+            token_symbol,
+            label,
+            label_type,
+            balance_normalized::text AS balance_normalized
+       FROM public.nodes
+      WHERE token_symbol = $1
+        AND (
+          address ILIKE $2
+          OR COALESCE(label, '') ILIKE $2
+          OR COALESCE(label_type, '') ILIKE $2
+        )
+      ORDER BY
+        CASE
+          WHEN address ILIKE $3 THEN 0
+          WHEN COALESCE(label, '') ILIKE $3 THEN 1
+          WHEN COALESCE(label_type, '') ILIKE $3 THEN 2
+          ELSE 3
+        END ASC,
+        COALESCE(balance_normalized, 0::numeric) DESC,
+        address ASC
+      LIMIT $4`,
+    [options.tokenSymbol, containsPattern, prefixPattern, safeLimit],
+    "search_token_holders",
+  );
+
+  return result.rows.map((row) => ({
+    address: String(row.address),
+    tokenSymbol: String(row.token_symbol),
+    label: row.label === null ? null : String(row.label),
+    labelType: row.label_type === null ? null : String(row.label_type),
+    balanceNormalized:
+      row.balance_normalized === null ? null : String(row.balance_normalized),
+  }));
+}
+
+export async function getWalletSummaries(options: {
+  tokenSymbol: string;
+  addresses: string[];
+  windowDays: number;
+}): Promise<WalletSummaryItem[]> {
+  if (!options.addresses.length) {
+    return [];
+  }
+
+  const safeWindowDays = Math.max(
+    1,
+    Math.min(365, Math.floor(options.windowDays || 7)),
+  );
+
+  const result = await queryReadWithRetry<{
+    address: string;
+    token_symbol: string;
+    label: string | null;
+    label_type: string | null;
+    balance_normalized: string | null;
+    current_supply_normalized: string | null;
+    baseline_balance: string | null;
+  }>(
+    `WITH requested AS (
+       SELECT address, ordinality
+         FROM unnest($2::text[]) WITH ORDINALITY AS t(address, ordinality)
+     ),
+     baseline_date AS (
+       SELECT MAX(bucket_date) AS value
+         FROM public.wallet_daily_balances
+        WHERE token_symbol = $1
+          AND bucket_date <= (CURRENT_DATE - ($3::text || ' days')::interval)::date
+     )
+     SELECT r.address,
+            $1 AS token_symbol,
+            n.label,
+            n.label_type,
+            COALESCE(n.balance_normalized, 0::numeric)::text AS balance_normalized,
+            tm.current_supply_normalized::text AS current_supply_normalized,
+            wdb.balance_normalized::text AS baseline_balance
+       FROM requested r
+       LEFT JOIN public.nodes n
+         ON n.token_symbol = $1
+        AND n.address = r.address
+       LEFT JOIN public.token_metadata tm
+         ON tm.token_symbol = $1
+       LEFT JOIN public.wallet_daily_balances wdb
+         ON wdb.token_symbol = $1
+        AND wdb.address = r.address
+        AND wdb.bucket_date = (SELECT value FROM baseline_date)
+      ORDER BY r.ordinality ASC`,
+    [options.tokenSymbol, options.addresses, safeWindowDays],
+    "get_wallet_summaries",
+  );
+
+  return result.rows.map((row) => {
+    const currentBalance = Number(row.balance_normalized ?? 0) || 0;
+    const supply = Number(row.current_supply_normalized ?? 0) || 0;
+    const sharePct =
+      supply > 0 ? Math.min(100, Math.max(0, (currentBalance / supply) * 100)) : 0;
+    const baseline =
+      row.baseline_balance !== null ? Number(row.baseline_balance) : null;
+    const deltaBalance =
+      baseline !== null && Number.isFinite(baseline)
+        ? currentBalance - baseline
+        : null;
+    const deltaPct =
+      deltaBalance !== null && baseline !== null
+        ? baseline > 0
+          ? (deltaBalance / baseline) * 100
+          : currentBalance > 0
+            ? 100
+            : 0
+        : null;
+
+    return {
+      address: String(row.address),
+      tokenSymbol: String(row.token_symbol),
+      label: row.label === null ? null : String(row.label),
+      labelType: row.label_type === null ? null : String(row.label_type),
+      balanceNormalized: String(row.balance_normalized ?? "0"),
+      sharePct,
+      deltaBalance,
+      deltaPct,
+    };
+  });
 }

@@ -8,10 +8,11 @@ import {
   readOptionalNumber,
   readPageNumber,
   readPositiveInt,
+  readStringList,
 } from "../http/params";
 import { ApiError } from "../http/apiError";
 import { handleRouteError, sendSuccess } from "../http/responses";
-import type { ApiServerDeps } from "../http/deps";
+import { defaultDeps, type ApiServerDeps } from "../http/deps";
 
 export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
   app.get("/transactions", async (request: Request, response: Response) => {
@@ -97,16 +98,48 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
         .toLowerCase();
       const sortDir =
         sortDirRaw === "asc" || sortDirRaw === "desc" ? sortDirRaw : undefined;
+      const fromBlock = request.query.fromBlock
+        ? readPositiveInt(String(request.query.fromBlock), 0)
+        : undefined;
+      const toBlock = request.query.toBlock
+        ? readPositiveInt(String(request.query.toBlock), 0)
+        : undefined;
+      const cursor = request.query.cursor
+        ? String(request.query.cursor).trim()
+        : undefined;
+
+      if (
+        (minAmount !== undefined &&
+          maxAmount !== undefined &&
+          minAmount > maxAmount) ||
+        (minUsd !== undefined && maxUsd !== undefined && minUsd > maxUsd) ||
+        (startTime !== undefined &&
+          endTime !== undefined &&
+          startTime.getTime() > endTime.getTime()) ||
+        (fromBlock !== undefined && toBlock !== undefined && fromBlock > toBlock)
+      ) {
+        throw new ApiError(
+          400,
+          "FILTER_RANGE_INVALID",
+          "Filter minimum bound cannot exceed maximum bound",
+          {
+            minAmount: minAmount ?? null,
+            maxAmount: maxAmount ?? null,
+            minUsd: minUsd ?? null,
+            maxUsd: maxUsd ?? null,
+            startTime: startTime?.toISOString() ?? null,
+            endTime: endTime?.toISOString() ?? null,
+            fromBlock: fromBlock ?? null,
+            toBlock: toBlock ?? null,
+          },
+        );
+      }
 
       const result = await deps.getTransactionsPageImpl({
         tokenSymbol,
         address,
-        fromBlock: request.query.fromBlock
-          ? readPositiveInt(String(request.query.fromBlock), 0)
-          : undefined,
-        toBlock: request.query.toBlock
-          ? readPositiveInt(String(request.query.toBlock), 0)
-          : undefined,
+        fromBlock,
+        toBlock,
         direction,
         counterparty,
         startTime,
@@ -120,6 +153,7 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
         sortDir,
         page,
         pageSize: clampedPageSize,
+        cursor,
       });
 
       sendSuccess(request, response, result, {
@@ -127,6 +161,10 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
           page,
           pageSize: clampedPageSize,
           total: Number(result?.total ?? 0),
+          ...(result?.nextCursor !== undefined
+            ? { nextCursor: result.nextCursor }
+            : {}),
+          ...(result?.hasMore !== undefined ? { hasMore: result.hasMore } : {}),
         },
       });
     } catch (error: unknown) {
@@ -172,6 +210,13 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
         1,
         apiConfig.transactionPageSizeMax,
       );
+      const excludeNormalRaw = String(request.query.excludeNormal ?? "")
+        .trim()
+        .toLowerCase();
+      const excludeNormal =
+        excludeNormalRaw === "true" || excludeNormalRaw === "1"
+          ? true
+          : undefined;
       const page = readPageNumber(request.query.page, pageSize);
 
       if (tokenSymbol && !isValidTokenSymbol(tokenSymbol)) {
@@ -229,6 +274,7 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
         maxConfidence,
         updatedSince,
         windowDays,
+        ...(excludeNormal !== undefined ? { excludeNormal } : {}),
         page,
         pageSize,
       });
@@ -244,4 +290,181 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
       handleRouteError(response, error);
     }
   });
+
+  app.get(
+    "/search",
+    (request: Request, response: Response, next) => {
+      const tokenSymbol = String(request.query.token ?? "")
+        .trim()
+        .toUpperCase();
+      const query = String(request.query.q ?? "")
+        .trim()
+        .toLowerCase();
+      const limit = clampInt(
+        readPositiveInt(String(request.query.limit ?? ""), 10),
+        1,
+        25,
+      );
+      const cacheKey = `search-holders:${tokenSymbol}:${query}:${limit}`;
+      deps.cacheMiddlewareImpl(cacheKey, 30_000)(request, response, next);
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const tokenSymbol = String(request.query.token ?? "")
+          .trim()
+          .toUpperCase();
+        const query = String(request.query.q ?? "").trim();
+        const limit = clampInt(
+          readPositiveInt(String(request.query.limit ?? ""), 10),
+          1,
+          25,
+        );
+
+        if (!tokenSymbol) {
+          throw new ApiError(
+            400,
+            "INVALID_REQUEST",
+            "token query parameter is required",
+            { query: "token" },
+          );
+        }
+        if (!isValidTokenSymbol(tokenSymbol)) {
+          throw new ApiError(
+            400,
+            "TOKEN_SYMBOL_INVALID",
+            "token query parameter is invalid",
+            { tokenSymbol },
+          );
+        }
+        if (query.length < 2 || query.length > 128) {
+          throw new ApiError(
+            400,
+            "INVALID_REQUEST",
+            "q query parameter must be between 2 and 128 characters",
+            { queryLength: query.length },
+          );
+        }
+
+        const searchImpl =
+          deps.searchTokenHoldersImpl ?? defaultDeps.searchTokenHoldersImpl!;
+        const items = await searchImpl({
+          tokenSymbol,
+          query,
+          limit,
+        });
+
+        sendSuccess(request, response, {
+          tokenSymbol,
+          query,
+          limit,
+          items,
+        });
+      } catch (error: unknown) {
+        handleRouteError(response, error);
+      }
+    },
+  );
+
+  app.get(
+    "/wallets/summary",
+    (request: Request, response: Response, next) => {
+      const tokenSymbol = String(request.query.token ?? "")
+        .trim()
+        .toUpperCase();
+      const addresses = [
+        ...new Set(
+          readStringList(
+            request.query.addresses ? String(request.query.addresses) : undefined,
+          ),
+        ),
+      ].slice(0, 25);
+      const windowDays = clampInt(
+        readPositiveInt(String(request.query.windowDays ?? ""), 7),
+        1,
+        365,
+      );
+      const cacheKey = `wallets-summary:${tokenSymbol}:${addresses.join(",")}:${windowDays}`;
+      deps.cacheMiddlewareImpl(cacheKey, 30_000)(request, response, next);
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const tokenSymbol = String(request.query.token ?? "")
+          .trim()
+          .toUpperCase();
+        const addresses = [
+          ...new Set(
+            readStringList(
+              request.query.addresses
+                ? String(request.query.addresses)
+                : undefined,
+            ),
+          ),
+        ];
+        const windowDays = clampInt(
+          readPositiveInt(String(request.query.windowDays ?? ""), 7),
+          1,
+          365,
+        );
+
+        if (!tokenSymbol) {
+          throw new ApiError(
+            400,
+            "INVALID_REQUEST",
+            "token query parameter is required",
+            { query: "token" },
+          );
+        }
+        if (!isValidTokenSymbol(tokenSymbol)) {
+          throw new ApiError(
+            400,
+            "TOKEN_SYMBOL_INVALID",
+            "token query parameter is invalid",
+            { tokenSymbol },
+          );
+        }
+        if (addresses.length === 0) {
+          throw new ApiError(
+            400,
+            "INVALID_REQUEST",
+            "addresses query parameter must contain at least one wallet address",
+            { query: "addresses" },
+          );
+        }
+        if (addresses.length > 25) {
+          throw new ApiError(
+            400,
+            "INVALID_REQUEST",
+            "addresses query parameter accepts at most 25 unique addresses",
+            { received: addresses.length, max: 25 },
+          );
+        }
+
+        const invalidAddress = addresses.find((addr) => !isValidAddress(addr));
+        if (invalidAddress) {
+          throw new ApiError(
+            400,
+            "ADDRESS_INVALID",
+            "addresses query parameter contains an invalid wallet address",
+            { address: invalidAddress },
+          );
+        }
+
+        const summaryImpl =
+          deps.getWalletSummariesImpl ?? defaultDeps.getWalletSummariesImpl!;
+        const items = await summaryImpl({
+          tokenSymbol,
+          addresses,
+          windowDays,
+        });
+
+        sendSuccess(request, response, {
+          tokenSymbol,
+          windowDays,
+          items,
+        });
+      } catch (error: unknown) {
+        handleRouteError(response, error);
+      }
+    },
+  );
 }

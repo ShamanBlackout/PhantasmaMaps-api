@@ -24,6 +24,18 @@ export function mapGraphNodeRow(row: QueryResultRow): GraphNodeRecord {
     balanceNormalized:
       row.balance_normalized === null ? null : String(row.balance_normalized),
     label: row.label === null ? null : String(row.label),
+    labelType:
+      row.label_type === null || row.label_type === undefined
+        ? null
+        : String(row.label_type),
+    labelSource:
+      row.label_source === null || row.label_source === undefined
+        ? null
+        : String(row.label_source),
+    labelConfidence:
+      row.label_confidence === null || row.label_confidence === undefined
+        ? null
+        : Number(row.label_confidence),
     metadata: (row.metadata as Record<string, unknown> | null) ?? null,
   };
 }
@@ -113,7 +125,93 @@ export function mapGraphEdgeRow(row: QueryResultRow): GraphEdgeRecord {
   };
 }
 
+const SAFE_DATA_IMAGE_URI_PATTERN =
+  /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=]+)$/i;
+const ICON_METADATA_KEYS = new Set(["icon", "logo", "image", "img"]);
+
+function sanitizeTokenIconValue(rawValue: unknown): string | null {
+  const value = String(rawValue ?? "").trim();
+  if (!value) {
+    return null;
+  }
+
+  const compactDataUri = value.replace(/\s+/g, "");
+  if (SAFE_DATA_IMAGE_URI_PATTERN.test(compactDataUri)) {
+    return compactDataUri;
+  }
+
+  if (/^https:\/\//i.test(value)) {
+    return value;
+  }
+
+  if (/^ipfs:\/\//i.test(value)) {
+    const cidPath = value.slice("ipfs://".length).replace(/^ipfs\//i, "");
+    return cidPath ? `https://ipfs.io/ipfs/${cidPath}` : null;
+  }
+
+  return null;
+}
+
+export function extractOnChainTokenIcon(
+  metadata: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!metadata || typeof metadata !== "object") {
+    return null;
+  }
+
+  const nestedEntries = metadata.metadata;
+  if (Array.isArray(nestedEntries)) {
+    for (const entry of nestedEntries) {
+      if (!entry || typeof entry !== "object") continue;
+      const key = String((entry as { key?: unknown }).key ?? "")
+        .trim()
+        .toLowerCase();
+      if (!ICON_METADATA_KEYS.has(key)) continue;
+      const sanitized = sanitizeTokenIconValue(
+        (entry as { value?: unknown }).value,
+      );
+      if (sanitized) {
+        return sanitized;
+      }
+    }
+  }
+
+  for (const fallbackField of [
+    metadata.icon,
+    metadata.logo,
+    metadata.logoUrl,
+    metadata.image,
+  ]) {
+    const sanitized = sanitizeTokenIconValue(fallbackField);
+    if (sanitized) {
+      return sanitized;
+    }
+  }
+
+  return null;
+}
+
+export function parseDataImageUri(
+  uri: string,
+): { mimeType: string; buffer: Buffer } | null {
+  const match = SAFE_DATA_IMAGE_URI_PATTERN.exec(String(uri || "").trim());
+  if (!match) {
+    return null;
+  }
+
+  const mimeType = match[1].toLowerCase() === "image/jpg"
+    ? "image/jpeg"
+    : match[1].toLowerCase();
+  try {
+    const buffer = Buffer.from(match[2], "base64");
+    return buffer.length > 0 ? { mimeType, buffer } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function mapTokenMetadataRow(row: QueryResultRow): TokenMetadataRecord {
+  const metadata = (row.metadata as Record<string, unknown> | null) ?? null;
   return {
     tokenSymbol: String(row.token_symbol),
     name: row.name === null ? null : String(row.name),
@@ -128,7 +226,8 @@ export function mapTokenMetadataRow(row: QueryResultRow): TokenMetadataRecord {
         ? null
         : String(row.max_supply_normalized),
     flags: (row.flags as Record<string, unknown> | null) ?? null,
-    metadata: (row.metadata as Record<string, unknown> | null) ?? null,
+    iconUrl: extractOnChainTokenIcon(metadata),
+    metadata,
     updatedAt: row.updated_at ? new Date(row.updated_at) : null,
   };
 }

@@ -4,6 +4,7 @@ import {
   createTokenPriceService,
   parseCoinGeckoIds,
   parseExplorerQuote,
+  parseSaturnxListedTokens,
   parseSaturnxQuote,
 } from "./priceService";
 
@@ -147,4 +148,80 @@ test("serves the last good quote as stale when every source fails", async () => 
   const expired = await service.getQuote("KCAL");
   assert.equal(expired.priceUsd, null);
   assert.equal(expired.source, null);
+});
+
+test("parseSaturnxListedTokens filters untradable and invalid symbols across payload variants", () => {
+  assert.deepEqual(
+    parseSaturnxListedTokens({
+      data: [
+        { symbol: "soul", tradable: true, poolCount: 3 },
+        { symbol: "SOUL", tradable: true },
+        { tokenSymbol: "kcal", pools: [{ id: "SOUL_KCAL" }] },
+        { symbol: "DEAD", tradable: false },
+        { symbol: "INACTIVE", isTradable: false },
+        { symbol: "DELISTED", delisted: true },
+        { symbol: "EMPTY1", poolCount: 0 },
+        { symbol: "EMPTY2", pools: [] },
+        { symbol: "BAD&SYMBOL=1" },
+        { symbol: "../EVIL" },
+      ],
+    }),
+    ["SOUL", "KCAL"],
+  );
+
+  assert.deepEqual(
+    parseSaturnxListedTokens({
+      tokens: [{ symbol: "angel" }, { symbol: "taz", active: false }],
+    }),
+    ["ANGEL"],
+  );
+});
+
+test("getSaturnListedTokens caches results, coalesces requests, and uses stale fallback on failure", async () => {
+  let currentTime = 1_000;
+  let saturnUp = true;
+  const { fetchImpl, calls } = createFetch((url) => {
+    if (!saturnUp) return new Error("network down");
+    if (url.includes("saturnx")) {
+      return {
+        data: [
+          { symbol: "SOUL", poolCount: 2 },
+          { symbol: "KCAL", poolCount: 2 },
+        ],
+      };
+    }
+    return {};
+  });
+
+  const service = createTokenPriceService({
+    fetchImpl,
+    staleMaxMs: 60 * 60_000,
+    now: () => currentTime,
+  });
+
+  const [first, second] = await Promise.all([
+    service.getSaturnListedTokens(),
+    service.getSaturnListedTokens(),
+  ]);
+  assert.deepEqual(first, ["SOUL", "KCAL"]);
+  assert.deepEqual(second, ["SOUL", "KCAL"]);
+  assert.equal(calls.length, 1);
+
+  currentTime += 5 * 60_000;
+  assert.deepEqual(await service.getSaturnListedTokens(), ["SOUL", "KCAL"]);
+  assert.equal(calls.length, 1);
+
+  // Advance past 15-minute fresh TTL while SaturnX is failing; stale lastGood should be served.
+  saturnUp = false;
+  currentTime += 11 * 60_000;
+  assert.deepEqual(await service.getSaturnListedTokens(), ["SOUL", "KCAL"]);
+  assert.equal(calls.length, 2);
+
+  // Initial failure with no prior good list returns empty array.
+  const failingService = createTokenPriceService({
+    fetchImpl: async () => {
+      throw new Error("blocked");
+    },
+  });
+  assert.deepEqual(await failingService.getSaturnListedTokens(), []);
 });

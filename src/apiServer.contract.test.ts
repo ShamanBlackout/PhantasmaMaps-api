@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import request from "supertest";
 import { createApiApp, type ApiServerDeps } from "./apiServer";
 import { apiConfig } from "./phantasma.config";
+import { extractOnChainTokenIcon } from "./db/rowMappers";
 
 function noCache() {
   return (_request: unknown, _response: unknown, next: () => void) => next();
@@ -51,7 +52,11 @@ function createDeps(): ApiServerDeps {
     getAddressConnectionsImpl: async () => [],
     getPrecomputedApiViewImpl: async () => null,
     refreshTokenPrecomputedViewsImpl: async () => {},
-    findAddressPathsImpl: async () => [],
+    findAddressPathsImpl: async () => ({
+      items: [],
+      totalPaths: 0,
+      truncated: false,
+    }),
     getTopHoldersImpl: async () => ({ items: [] }),
     getFullTokenGraphImpl: async () => ({
       totalSupply: 1000,
@@ -176,6 +181,53 @@ test("degraded token graphs do not exceed the caller's small edge cap", async ()
   assert.equal(result.status, 200);
   assert.deepEqual(limits, [2, 2]);
   assert.equal(result.body.meta.appliedLimits.edgeLimit, 2);
+});
+
+test("GET /trace/paths returns the directed search result with clamped limits", async () => {
+  const deps = createDeps();
+  const fromAddress = "P2KSourceWallet000000000000000000000000000000";
+  const toAddress = "P2KDestinationWallet0000000000000000000000000";
+  const cacheKeys: string[] = [];
+  const received: unknown[] = [];
+  const item = {
+    nodePath: [fromAddress, toAddress],
+    hopCount: 1,
+    totalVolume: 3,
+    bottleneckVolume: 3,
+    hops: [],
+  };
+  deps.cacheMiddlewareImpl = (key) => {
+    cacheKeys.push(key);
+    return noCache();
+  };
+  deps.findAddressPathsImpl = async (options) => {
+    received.push(options);
+    return { items: [item], totalPaths: 7, truncated: true };
+  };
+
+  const response = await request(createApiApp(deps)).get(
+    `/trace/paths?token=SOUL&from=${fromAddress}&to=${toAddress}&maxHops=20&limit=500&stopAtTerminals=false`,
+  );
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(received, [
+    { tokenSymbol: "SOUL", fromAddress, toAddress, maxHops: 8, pathLimit: 100 },
+  ]);
+  assert.deepEqual(response.body.data, {
+    tokenSymbol: "SOUL",
+    fromAddress,
+    toAddress,
+    maxHops: 8,
+    limit: 100,
+    totalPaths: 7,
+    truncated: true,
+    items: [item],
+  });
+  assert.ok(
+    cacheKeys.includes(
+      `trace-paths:SOUL:directed-v2:${fromAddress}:${toAddress}:8:100`,
+    ),
+  );
 });
 
 test("GET /graph/token/:tokenSymbol accepts topHoldersLimit override", async () => {
@@ -522,4 +574,394 @@ test("GET /prices/:tokenSymbol rejects invalid symbols", async () => {
 
   assert.equal(response.status, 400);
   assert.equal(response.body?.error?.code, "TOKEN_SYMBOL_INVALID");
+});
+
+
+test("adds security headers, sanitizes X-Request-Id, and returns JSON 404 envelope", async () => {
+  const app = createApiApp(createDeps());
+
+  const validIdRes = await request(app)
+    .get("/live")
+    .set("X-Request-Id", "req_valid-123");
+  assert.equal(validIdRes.status, 200);
+  assert.equal(validIdRes.headers["x-request-id"], "req_valid-123");
+  assert.equal(validIdRes.headers["x-content-type-options"], "nosniff");
+  assert.equal(validIdRes.headers["referrer-policy"], "no-referrer");
+  assert.equal(validIdRes.headers["x-frame-options"], "DENY");
+  assert.equal(validIdRes.body?.data?.status, "alive");
+
+  const unsafeIdRes = await request(app)
+    .get("/unknown-route")
+    .set("X-Request-Id", "bad id with spaces!");
+  assert.equal(unsafeIdRes.status, 404);
+  assert.equal(unsafeIdRes.body?.error?.code, "INVALID_REQUEST");
+  assert.notEqual(unsafeIdRes.headers["x-request-id"], "bad id with spaces!");
+});
+
+test("GET /openapi.json returns OpenAPI 3.1 document", async () => {
+  const app = createApiApp(createDeps());
+  const response = await request(app).get("/openapi.json");
+
+  assert.equal(response.status, 200);
+  assert.equal(response.body?.openapi, "3.1.0");
+  assert.ok(response.body?.paths?.["/search"]);
+  assert.ok(response.body?.paths?.["/wallets/summary"]);
+  assert.ok(response.body?.paths?.["/analytics/tokens/{tokenSymbol}/highlights"]);
+});
+
+test("rate limiter returns 429 RATE_LIMITED with Retry-After and X-RateLimit headers when enabled", async () => {
+  const deps = createDeps();
+  deps.rateLimitEnabled = true;
+  const app = createApiApp(deps);
+
+  let lastRes = await request(app).get("/transactions");
+  for (let i = 1; i < 31; i += 1) {
+    lastRes = await request(app).get("/transactions");
+  }
+
+  assert.equal(lastRes.status, 429);
+  assert.equal(lastRes.body?.error?.code, "RATE_LIMITED");
+  assert.ok(lastRes.headers["retry-after"]);
+  assert.ok(lastRes.headers["x-ratelimit-limit"]);
+  assert.equal(lastRes.headers["x-ratelimit-remaining"], "0");
+});
+
+test("GET /transactions rejects inverted filter ranges and forwards cursor pagination", async () => {
+  let capturedCursor: string | undefined;
+  const deps = createDeps();
+  deps.getTransactionsPageImpl = async (options) => {
+    capturedCursor = options.cursor;
+    return {
+      page: 1,
+      pageSize: 50,
+      total: 100,
+      nextCursor: "next-cursor-token",
+      hasMore: true,
+      items: [],
+    };
+  };
+  const app = createApiApp(deps);
+
+  const invalidRes = await request(app).get(
+    "/transactions?minAmount=100&maxAmount=10",
+  );
+  assert.equal(invalidRes.status, 400);
+  assert.equal(invalidRes.body?.error?.code, "FILTER_RANGE_INVALID");
+
+  const validRes = await request(app).get(
+    "/transactions?cursor=abcCursor123",
+  );
+  assert.equal(validRes.status, 200);
+  assert.equal(capturedCursor, "abcCursor123");
+  assert.equal(validRes.body?.meta?.pagination?.nextCursor, "next-cursor-token");
+  assert.equal(validRes.body?.meta?.pagination?.hasMore, true);
+});
+
+test("GET /search validates params and returns matching holders", async () => {
+  const deps = createDeps();
+  deps.searchTokenHoldersImpl = async ({ tokenSymbol, query, limit }) => [
+    {
+      address: "P2KDFxeeHNXsofabZmQ4L7d9B7n2Cm4S62GQsMqscGCJcnZ",
+      tokenSymbol,
+      label: `Match ${query} (${limit})`,
+      labelType: "exchange",
+      balanceNormalized: "12345",
+    },
+  ];
+  const app = createApiApp(deps);
+
+  const shortQuery = await request(app).get("/search?token=SOUL&q=a");
+  assert.equal(shortQuery.status, 400);
+  assert.equal(shortQuery.body?.error?.code, "INVALID_REQUEST");
+
+  const okRes = await request(app).get("/search?token=SOUL&q=Phantasma&limit=5");
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body?.data?.items?.length, 1);
+  assert.equal(okRes.body?.data?.items?.[0]?.label, "Match Phantasma (5)");
+});
+
+test("GET /wallets/summary validates addresses and returns batch summary", async () => {
+  const addr1 = "P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF";
+  const addr2 = "P2Kd4TsHvN8wMqBbCpRsuY3K7Je5FXZ9kQ6Lmj4WXyz";
+  const deps = createDeps();
+  deps.getWalletSummariesImpl = async ({ tokenSymbol, addresses }) =>
+    addresses.map((address) => ({
+      address,
+      tokenSymbol,
+      label: "Watched",
+      labelType: "whale",
+      balanceNormalized: "500",
+      sharePct: 5,
+      deltaBalance: 25,
+      deltaPct: 5.26,
+    }));
+  const app = createApiApp(deps);
+
+  const invalidRes = await request(app).get(
+    "/wallets/summary?token=SOUL&addresses=not-a-valid-address",
+  );
+  assert.equal(invalidRes.status, 400);
+  assert.equal(invalidRes.body?.error?.code, "ADDRESS_INVALID");
+
+  const okRes = await request(app).get(
+    `/wallets/summary?token=SOUL&addresses=${addr1},${addr2},${addr1}&windowDays=7`,
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body?.data?.items?.length, 2);
+  assert.equal(okRes.body?.data?.items?.[0]?.deltaBalance, 25);
+});
+
+test("GET /analytics/tokens/:tokenSymbol/highlights returns narrative summary", async () => {
+  const deps = createDeps();
+  deps.getTokenTopMoversImpl = async () => [
+    {
+      tokenSymbol: "SOUL",
+      address: "P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF",
+      label: "Treasury",
+      labelType: "treasury",
+      latestDate: "2026-12-01",
+      baselineDate: "2026-11-30",
+      latestBalance: 250000,
+      baselineBalance: 100000,
+      deltaBalance: 150000,
+      deltaPct: 150,
+    },
+  ];
+  deps.getTokenDailyMetricsImpl = async () => [
+    {
+      tokenSymbol: "SOUL",
+      bucketDate: "2026-11-24",
+      holderCount: 100,
+      newHolderCount: 2,
+      lostHolderCount: 1,
+      activeWalletCount: 40,
+      transactionCount: 120,
+      transferVolume: 5000,
+      currentSupply: 1000000,
+      top10Share: 61.5,
+      top50Share: 80,
+      topWalletShare: 20,
+      giniCoefficient: 0.7,
+      medianTransferAmount: 10,
+      avgTransferAmount: 40,
+      updatedAt: null,
+    },
+    {
+      tokenSymbol: "SOUL",
+      bucketDate: "2026-12-01",
+      holderCount: 105,
+      newHolderCount: 5,
+      lostHolderCount: 0,
+      activeWalletCount: 52,
+      transactionCount: 180,
+      transferVolume: 8500,
+      currentSupply: 1000000,
+      top10Share: 62.5,
+      top50Share: 81,
+      topWalletShare: 21,
+      giniCoefficient: 0.71,
+      medianTransferAmount: 12,
+      avgTransferAmount: 45,
+      updatedAt: null,
+    },
+  ];
+  const app = createApiApp(deps);
+
+  const response = await request(app).get(
+    "/analytics/tokens/SOUL/highlights",
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.body?.data?.top10ShareCurrent, 62.5);
+  assert.equal(response.body?.data?.top10ShareDelta7d, 1);
+  assert.equal(response.body?.data?.biggestInflow?.label, "Treasury");
+  assert.ok(Array.isArray(response.body?.data?.highlights));
+  assert.equal(response.body?.data?.highlights?.length, 2);
+});
+
+test("reconcileTokenGraphWithLiveBalances bounds RPC concurrency and caches lookups", async () => {
+  const deps = createDeps();
+  let inFlight = 0;
+  let maxObservedInFlight = 0;
+  let rpcCalls = 0;
+
+  const nodes = Array.from({ length: 20 }, (_, i) => ({
+    address: `P2K${String(i + 1).padStart(32, "A")}`,
+    balance: "100",
+    balanceNormalized: "100",
+  }));
+
+  deps.getFullTokenGraphImpl = async () => ({
+    totalSupply: "1000",
+    nodes,
+    edges: [],
+  });
+  deps.rpcClient.getAccount = async () => {
+    rpcCalls += 1;
+    inFlight += 1;
+    maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    inFlight -= 1;
+    return {
+      balances: [{ symbol: "SOUL", amount: "4000000000" }],
+      stake: "0",
+    };
+  };
+
+  const app = createApiApp(deps);
+  const res1 = await request(app).get("/graph/token/SOUL");
+  assert.equal(res1.status, 200);
+  assert.ok(maxObservedInFlight <= apiConfig.reconcileConcurrency);
+  assert.equal(rpcCalls, 20);
+
+  // Second request within cache TTL reuses per-client account cache without hitting RPC again.
+  const res2 = await request(app).get("/graph/token/SOUL");
+  assert.equal(res2.status, 200);
+  assert.equal(rpcCalls, 20);
+});
+
+test("analytics routes normalize lowercase tokenSymbol and compute accurate highlights day span", async () => {
+  const deps = createDeps();
+  let metricsTokenArg = "";
+  let moversTokenArg = "";
+  deps.getTokenDailyMetricsImpl = async (tokenSymbol) => {
+    metricsTokenArg = tokenSymbol;
+    return [
+      {
+        tokenSymbol: "SOUL",
+        bucketDate: "2026-11-28",
+        holderCount: 90,
+        newHolderCount: 1,
+        lostHolderCount: 0,
+        activeWalletCount: 20,
+        transactionCount: 50,
+        transferVolume: 2000,
+        currentSupply: 1000000,
+        top10Share: 50,
+        top50Share: 75,
+        topWalletShare: 18,
+        giniCoefficient: 0.65,
+        medianTransferAmount: 10,
+        avgTransferAmount: 40,
+        updatedAt: null,
+      },
+      {
+        tokenSymbol: "SOUL",
+        bucketDate: "2026-12-01",
+        holderCount: 95,
+        newHolderCount: 5,
+        lostHolderCount: 0,
+        activeWalletCount: 28,
+        transactionCount: 70,
+        transferVolume: 3000,
+        currentSupply: 1000000,
+        top10Share: 52.5,
+        top50Share: 77,
+        topWalletShare: 19,
+        giniCoefficient: 0.66,
+        medianTransferAmount: 12,
+        avgTransferAmount: 42,
+        updatedAt: null,
+      },
+    ];
+  };
+  deps.getTokenTopMoversImpl = async (tokenSymbol) => {
+    moversTokenArg = tokenSymbol;
+    return [];
+  };
+
+  const app = createApiApp(deps);
+  const tsRes = await request(app).get("/analytics/tokens/soul/timeseries?days=7");
+  assert.equal(tsRes.status, 200);
+  assert.equal(metricsTokenArg, "SOUL");
+  assert.equal(tsRes.body?.data?.tokenSymbol, "SOUL");
+
+  const mvRes = await request(app).get("/analytics/tokens/soul/top-movers");
+  assert.equal(mvRes.status, 200);
+  assert.equal(moversTokenArg, "SOUL");
+  assert.equal(mvRes.body?.data?.tokenSymbol, "SOUL");
+
+  const hiRes = await request(app).get("/analytics/tokens/SOUL/highlights");
+  assert.equal(hiRes.status, 200);
+  const concentrationHighlight = hiRes.body?.data?.highlights?.find(
+    (item: { kind?: string }) => item.kind === "concentration",
+  );
+  assert.match(String(concentrationHighlight?.detail || ""), /over 3d\)$/);
+});
+
+test("GET /labels/nodes forwards excludeNormal filter when enabled", async () => {
+  const deps = createDeps();
+  let captured: Record<string, unknown> = {};
+  deps.getLabeledNodesImpl = async (options) => {
+    captured = options as Record<string, unknown>;
+    return { page: 1, pageSize: 50, total: 0, appliedFilters: {}, items: [] };
+  };
+  const app = createApiApp(deps);
+  const response = await request(app).get(
+    "/labels/nodes?tokenSymbol=SOUL&excludeNormal=true",
+  );
+  assert.equal(response.status, 200);
+  assert.equal(captured.excludeNormal, true);
+});
+
+test("extractOnChainTokenIcon and GET /tokens/:tokenSymbol/icon serve safe on-chain images", async () => {
+  const pngDataUri =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  assert.equal(
+    extractOnChainTokenIcon({
+      metadata: [{ key: "icon", value: pngDataUri }],
+    }),
+    pngDataUri,
+  );
+  assert.equal(
+    extractOnChainTokenIcon({
+      metadata: [{ key: "icon", value: "data:image/svg+xml;base64,PHN2Zz4=" }],
+    }),
+    null,
+  );
+  assert.equal(
+    extractOnChainTokenIcon({ logo: "javascript:alert(1)" }),
+    null,
+  );
+
+  const deps = createDeps();
+  deps.getAvailableTokenIconSymbolsImpl = async () => ["ANGEL"];
+  deps.getTokenIconImpl = async (tokenSymbol) =>
+    tokenSymbol === "ANGEL" ? pngDataUri : null;
+
+  const app = createApiApp(deps);
+  const tokensRes = await request(app).get("/tokens");
+  assert.equal(tokensRes.status, 200);
+  assert.deepEqual(tokensRes.body?.data?.iconTokens, ["ANGEL"]);
+
+  const iconRes = await request(app).get("/tokens/angel/icon");
+  assert.equal(iconRes.status, 200);
+  assert.equal(iconRes.headers["content-type"], "image/png");
+  assert.equal(iconRes.headers["cross-origin-resource-policy"], "cross-origin");
+  assert.ok(Buffer.isBuffer(iconRes.body) && iconRes.body.length > 0);
+
+  const missingRes = await request(app).get("/tokens/SOUL/icon");
+  assert.equal(missingRes.status, 404);
+  assert.equal(missingRes.body?.error?.code, "TOKEN_ICON_NOT_FOUND");
+});
+
+test("GET /tokens intersects saturnTokens with tracked items and tolerates Saturn errors", async () => {
+  const deps = createDeps();
+  deps.getSaturnListedTokensImpl = async () => ["soul", "UNTRACKED", "SOUL"];
+  const app = createApiApp(deps);
+
+  const response = await request(app).get("/tokens");
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body?.data?.items, ["SOUL", "KCAL"]);
+  assert.deepEqual(response.body?.data?.saturnTokens, ["SOUL"]);
+
+  const failingDeps = createDeps();
+  failingDeps.getSaturnListedTokensImpl = async () => {
+    throw new Error("saturn offline");
+  };
+  const failingApp = createApiApp(failingDeps);
+  const fallbackRes = await request(failingApp).get("/tokens");
+  assert.equal(fallbackRes.status, 200);
+  assert.deepEqual(fallbackRes.body?.data?.items, ["SOUL", "KCAL"]);
+  assert.equal(fallbackRes.body?.data?.saturnTokens, undefined);
 });

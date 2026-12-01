@@ -61,6 +61,9 @@ export interface GraphNodeRecord {
   balance: string | null;
   balanceNormalized: string | null;
   label: string | null;
+  labelType?: string | null;
+  labelSource?: string | null;
+  labelConfidence?: number | null;
   metadata: Record<string, unknown> | null;
 }
 
@@ -88,6 +91,8 @@ export interface PaginatedTransactionsResult {
   page: number;
   pageSize: number;
   total: number;
+  nextCursor?: string | null;
+  hasMore?: boolean;
   appliedFilters?: Record<string, unknown>;
   items: Array<Record<string, unknown>>;
 }
@@ -139,12 +144,42 @@ export interface TokenDailyMetricsRecord {
 export interface TokenTopMoverRecord {
   tokenSymbol: string;
   address: string;
+  label?: string | null;
+  labelType?: string | null;
+  labelSource?: string | null;
+  labelConfidence?: number | null;
   latestDate: string;
   baselineDate: string;
   latestBalance: number;
   baselineBalance: number;
   deltaBalance: number;
-  deltaPct: number;
+  deltaPct: number | null;
+}
+
+export interface HolderSearchItem {
+  address: string;
+  tokenSymbol: string;
+  label: string | null;
+  labelType: string | null;
+  balanceNormalized: string | null;
+}
+
+export interface WalletSummaryItem {
+  address: string;
+  tokenSymbol: string;
+  label: string | null;
+  labelType: string | null;
+  balanceNormalized: string;
+  sharePct: number;
+  deltaBalance: number | null;
+  deltaPct: number | null;
+}
+
+export interface TokenHighlightItem {
+  kind: "inflow" | "outflow" | "concentration" | "activity";
+  title: string;
+  detail: string;
+  address?: string | null;
 }
 
 export interface TokenMetadataRecord {
@@ -157,6 +192,7 @@ export interface TokenMetadataRecord {
   maxSupplyRaw: string | null;
   maxSupplyNormalized: string | null;
   flags: Record<string, unknown> | null;
+  iconUrl?: string | null;
   metadata: Record<string, unknown> | null;
   updatedAt: Date | null;
 }

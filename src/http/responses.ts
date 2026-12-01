@@ -4,13 +4,22 @@ import { ApiError, type ApiErrorCode } from "./apiError";
 
 type ResponseMeta = Record<string, unknown>;
 
+const SAFE_REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
 export function getRequestId(request: Request): string {
-  return String(request.headers["x-request-id"] || randomUUID());
+  const raw = request.headers["x-request-id"];
+  const candidate = Array.isArray(raw) ? raw[0] : raw;
+  const trimmed = String(candidate ?? "").trim();
+  return SAFE_REQUEST_ID_RE.test(trimmed) ? trimmed : randomUUID();
 }
 
-function createEtagFromData(data: unknown): string {
-  const digest = createHash("sha1").update(JSON.stringify(data)).digest("hex");
+export function createEtagFromSerializedJson(serializedJson: string): string {
+  const digest = createHash("sha1").update(serializedJson).digest("hex");
   return `W/"${digest}"`;
+}
+
+export function createEtagFromData(data: unknown): string {
+  return createEtagFromSerializedJson(JSON.stringify(data));
 }
 
 export function sendSuccess(

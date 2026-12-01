@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { closeDatabasePool, databasePool } from "./database";
+import { DEFAULT_LABEL_SOURCE } from "./labelingRubric";
 
 const OUTPUT_FILE = path.resolve("labeling-review-sample.json");
 
@@ -115,7 +116,7 @@ function toNumber(value: string | number | null | undefined): number | null {
 
 async function runLabelReviewSample(): Promise<void> {
   const labelSource =
-    readOptionalStringArg("label-source") ?? "heuristic_rubric_v1";
+    readOptionalStringArg("label-source") ?? DEFAULT_LABEL_SOURCE;
   const labelVersion = readOptionalStringArg("label-version");
   const tokenFilter =
     readOptionalStringArg("label-token")?.toUpperCase() ?? null;
@@ -141,7 +142,9 @@ async function runLabelReviewSample(): Promise<void> {
   );
 
   if (!includeNormal) {
-    filters.push("n.label <> 'normal'");
+    filters.push(
+      "COALESCE(n.label_type, LOWER(COALESCE(n.label, ''))) <> 'normal'",
+    );
   }
 
   if (labelVersion) {

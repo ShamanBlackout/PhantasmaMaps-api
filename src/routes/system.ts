@@ -1,16 +1,38 @@
 import type { Request, Response, Express } from "express";
 import { handleRouteError, sendSuccess } from "../http/responses";
-import type { ApiServerDeps } from "../http/deps";
-import { readPositiveInt, readStringList } from "../http/params";
+import { defaultDeps, type ApiServerDeps } from "../http/deps";
+import { clampInt, readPositiveInt, readStringList } from "../http/params";
+import { OPENAPI_SPEC } from "../http/openapiSpec";
 
 export function registerSystemRoutes(app: Express, deps: ApiServerDeps): void {
-  app.get("/health", async (_request: Request, response: Response) => {
+  app.get("/live", (request: Request, response: Response) => {
+    sendSuccess(request, response, {
+      ok: true,
+      status: "alive",
+      uptimeSeconds: Math.floor(process.uptime()),
+    });
+  });
+
+  app.get("/openapi.json", (_request: Request, response: Response) => {
+    response.json(OPENAPI_SPEC);
+  });
+
+  app.get("/health", async (request: Request, response: Response) => {
     try {
       await deps.testDatabaseConnectionImpl();
-      sendSuccess(_request, response, {
+      const cacheStats = (
+        deps.getCacheStatsImpl ?? defaultDeps.getCacheStatsImpl
+      )?.();
+      const poolStats = (
+        deps.getPoolStatsImpl ?? defaultDeps.getPoolStatsImpl
+      )?.();
+
+      sendSuccess(request, response, {
         ok: true,
         status: "healthy",
         database: "up",
+        ...(poolStats ? { pool: poolStats } : {}),
+        ...(cacheStats ? { cache: cacheStats } : {}),
       });
     } catch (error: unknown) {
       console.error(
@@ -24,7 +46,7 @@ export function registerSystemRoutes(app: Express, deps: ApiServerDeps): void {
       );
 
       sendSuccess(
-        _request,
+        request,
         response,
         {
           ok: false,
@@ -42,32 +64,42 @@ export function registerSystemRoutes(app: Express, deps: ApiServerDeps): void {
     }
   });
 
-  app.get("/sync-status", async (_request: Request, response: Response) => {
-    try {
-      const [syncStatesResult, chainHeadResult] = await Promise.allSettled([
-        deps.getSyncStatesImpl(),
-        deps.rpcClient.getBlockHeight(),
-      ]);
+  app.get(
+    "/sync-status",
+    (request: Request, response: Response, next) => {
+      deps.cacheMiddlewareImpl("sync-status", 10_000)(request, response, next);
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const [syncStatesResult, chainHeadResult] = await Promise.allSettled([
+          deps.getSyncStatesImpl(),
+          deps.rpcClient.getBlockHeight(),
+        ]);
 
-      if (syncStatesResult.status !== "fulfilled") {
-        throw syncStatesResult.reason;
+        if (syncStatesResult.status !== "fulfilled") {
+          throw syncStatesResult.reason;
+        }
+
+        sendSuccess(request, response, {
+          items: syncStatesResult.value,
+          chainHeadBlockHeight:
+            chainHeadResult.status === "fulfilled"
+              ? Number(chainHeadResult.value)
+              : null,
+        });
+      } catch (error: unknown) {
+        handleRouteError(response, error);
       }
-
-      sendSuccess(_request, response, {
-        items: syncStatesResult.value,
-        chainHeadBlockHeight:
-          chainHeadResult.status === "fulfilled"
-            ? Number(chainHeadResult.value)
-            : null,
-      });
-    } catch (error: unknown) {
-      handleRouteError(response, error);
-    }
-  });
+    },
+  );
 
   app.get("/sync-claims", async (request: Request, response: Response) => {
     try {
-      const limit = readPositiveInt(String(request.query.limit ?? ""), 100);
+      const limit = clampInt(
+        readPositiveInt(String(request.query.limit ?? ""), 100),
+        1,
+        500,
+      );
       const result = await deps.getBlockSyncClaimsViewImpl({
         statuses: readStringList(
           request.query.status ? String(request.query.status) : undefined,
