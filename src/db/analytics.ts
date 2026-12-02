@@ -32,6 +32,8 @@ function mapTokenDailyMetricsRow(row: QueryResultRow): TokenDailyMetricsRecord {
     giniCoefficient: Number(row.gini_coefficient ?? 0),
     medianTransferAmount: Number(row.median_transfer_amount ?? 0),
     avgTransferAmount: Number(row.avg_transfer_amount ?? 0),
+    gasFeeCount: Number(row.gas_fee_count ?? 0),
+    gasFeeVolume: Number(row.gas_fee_volume ?? 0),
     updatedAt: row.updated_at ? new Date(row.updated_at) : null,
   };
 }
@@ -140,7 +142,7 @@ export async function refreshTokenAnalyticsForDate(
              AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
              AND from_address ~ '${WALLET_ADDRESS_REGEX}'
              AND (
-               COALESCE(event_kind, 'transfer') = 'burn'
+               COALESCE(event_kind, 'transfer') IN ('burn', 'gas_fee')
                OR (
                  COALESCE(event_kind, 'transfer') = 'transfer'
                  AND from_address IS DISTINCT FROM to_address
@@ -269,7 +271,7 @@ export async function refreshTokenAnalyticsForDate(
                AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
                AND from_address ~ '${WALLET_ADDRESS_REGEX}'
                AND (
-                 COALESCE(event_kind, 'transfer') = 'burn'
+                 COALESCE(event_kind, 'transfer') IN ('burn', 'gas_fee')
                  OR (
                    COALESCE(event_kind, 'transfer') = 'transfer'
                    AND from_address IS DISTINCT FROM to_address
@@ -446,6 +448,8 @@ export async function refreshTokenAnalyticsForDate(
          gini_coefficient,
          median_transfer_amount,
          avg_transfer_amount,
+         gas_fee_count,
+         gas_fee_volume,
          created_at,
          updated_at
        )
@@ -480,6 +484,14 @@ export async function refreshTokenAnalyticsForDate(
            AND timestamp >= ($2::date)::timestamp
            AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
            AND COALESCE(event_kind, 'transfer') = 'transfer'
+       ),
+       scoped_gas_fees AS (
+         SELECT COALESCE(amount_normalized, 0::numeric) AS amount_normalized
+         FROM transactions
+         WHERE token_symbol = $1
+           AND timestamp >= ($2::date)::timestamp
+           AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
+           AND COALESCE(event_kind, 'transfer') = 'gas_fee'
        )
        SELECT
          $1,
@@ -569,6 +581,8 @@ export async function refreshTokenAnalyticsForDate(
          ),
          (SELECT COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount_normalized), 0::numeric) FROM scoped_transactions),
          (SELECT COALESCE(AVG(amount_normalized), 0::numeric) FROM scoped_transactions),
+         (SELECT COUNT(*) FROM scoped_gas_fees),
+         (SELECT COALESCE(SUM(amount_normalized), 0::numeric) FROM scoped_gas_fees),
          NOW(),
          NOW()
        ON CONFLICT (token_symbol, bucket_date) DO UPDATE
@@ -585,6 +599,8 @@ export async function refreshTokenAnalyticsForDate(
              gini_coefficient = EXCLUDED.gini_coefficient,
              median_transfer_amount = EXCLUDED.median_transfer_amount,
              avg_transfer_amount = EXCLUDED.avg_transfer_amount,
+             gas_fee_count = EXCLUDED.gas_fee_count,
+             gas_fee_volume = EXCLUDED.gas_fee_volume,
              updated_at = NOW()`,
       [tokenSymbol, normalizedBucketDate],
     );
@@ -625,6 +641,8 @@ export async function getTokenDailyMetrics(
        gini_coefficient,
        median_transfer_amount,
        avg_transfer_amount,
+       gas_fee_count,
+       gas_fee_volume,
        updated_at
      FROM token_daily_metrics
      WHERE token_symbol = $1
@@ -692,7 +710,7 @@ export async function getTokenTopMovers(
          FROM scoped_transactions
          WHERE from_address ~ '${WALLET_ADDRESS_REGEX}'
            AND (
-             event_kind = 'burn'
+             event_kind IN ('burn', 'gas_fee')
              OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
            )
        ) deltas

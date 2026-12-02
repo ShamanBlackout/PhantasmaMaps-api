@@ -26,7 +26,7 @@ export interface ParsedTokenLedgerEvent {
   chainName: string;
   address: string;
   relatedAddress: string | null;
-  eventKind: "burn" | "mint";
+  eventKind: "burn" | "mint" | "gas_fee";
   amount: string;
   metadata: Record<string, unknown>;
 }
@@ -36,7 +36,7 @@ export interface ParsedBalanceTouch {
   tokenSymbol: string;
   chainName: string;
   address: string;
-  reason: "transfer" | "burn" | "mint";
+  reason: "transfer" | "burn" | "mint" | "gas_fee";
 }
 
 export interface ParsedBlockResult {
@@ -138,6 +138,8 @@ export interface TokenDailyMetricsRecord {
   giniCoefficient: number;
   medianTransferAmount: number;
   avgTransferAmount: number;
+  gasFeeCount?: number;
+  gasFeeVolume?: number;
   updatedAt: Date | null;
 }
 

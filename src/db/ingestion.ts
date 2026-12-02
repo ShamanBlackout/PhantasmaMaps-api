@@ -114,7 +114,7 @@ export async function upsertTokenLedgerEvents(
     tokenSymbol: string;
     address: string;
     relatedAddress: string | null;
-    eventKind: "burn" | "mint";
+    eventKind: "burn" | "mint" | "gas_fee";
     amount: string;
     metadata: Record<string, unknown>;
   }>,
@@ -146,6 +146,8 @@ export async function upsertTokenLedgerEvents(
         `($${baseIndex}, $${baseIndex + 1}, $${baseIndex + 2}, $${baseIndex + 3}, $${baseIndex + 4}, $${baseIndex + 5}, $${baseIndex + 6}, $${baseIndex + 7}, $${baseIndex + 8}, $${baseIndex + 9}, $${baseIndex + 10}, $${baseIndex + 11})`,
       );
 
+      const isDebit =
+        event.eventKind === "burn" || event.eventKind === "gas_fee";
       values.push(
         event.txHash,
         event.eventIndex,
@@ -153,8 +155,8 @@ export async function upsertTokenLedgerEvents(
         event.tokenSymbol,
         event.blockHeight,
         event.timestamp,
-        event.eventKind === "burn" ? event.address : counterparty,
-        event.eventKind === "burn" ? counterparty : event.address,
+        isDebit ? event.address : counterparty,
+        isDebit ? counterparty : event.address,
         event.relatedAddress,
         storedAmounts.amount,
         storedAmounts.amountNormalized,

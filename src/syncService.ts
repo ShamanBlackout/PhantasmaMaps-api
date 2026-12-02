@@ -84,7 +84,7 @@ function collectNodeSeeds(parsedBlock: {
     tokenSymbol: string;
     address: string;
     relatedAddress: string | null;
-    eventKind: "burn" | "mint";
+    eventKind: "burn" | "mint" | "gas_fee";
   }>;
 }): Array<{
   txHash: string;

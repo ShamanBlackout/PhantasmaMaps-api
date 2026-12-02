@@ -47,6 +47,92 @@ function isTokenSupplyEvent(event: Event): boolean {
   return kind === "tokenburn" || kind === "tokenmint";
 }
 
+function toBaseUnitString(value: unknown): string | null {
+  if (typeof value === "bigint") {
+    return value > 0n ? value.toString() : null;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0) return null;
+    return String(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return /^[1-9][0-9]*$/.test(trimmed) ? trimmed : null;
+  }
+  return null;
+}
+
+/**
+ * Extracts per-payer GasPayment candidate base-unit amounts from a transaction
+ * so matching KCAL TokenBurn events can be classified as gas fees rather than
+ * voluntary token burns.
+ */
+export function extractGasPaymentAmounts(
+  tx: TransactionData,
+): Map<string, Set<string>[]> {
+  const byPayer = new Map<string, Set<string>[]>();
+  const txEvents = tx.events ?? [];
+
+  for (const event of txEvents) {
+    if (String(event.kind ?? "").toLowerCase() !== "gaspayment") {
+      continue;
+    }
+
+    const payer = String(event.address ?? tx.gasPayer ?? "").trim();
+    if (!payer) {
+      continue;
+    }
+
+    const candidates = new Set<string>();
+    try {
+      const decoded = PhantasmaTS.getGasEventData(event.data);
+      const amountStr = toBaseUnitString(decoded?.amount);
+      if (amountStr) {
+        candidates.add(amountStr);
+        const priceStr = toBaseUnitString(decoded?.price);
+        if (priceStr && priceStr !== "1") {
+          candidates.add((BigInt(amountStr) * BigInt(priceStr)).toString());
+        }
+      }
+    } catch {
+      const fallbackFee = toBaseUnitString(tx.fee);
+      if (fallbackFee) {
+        candidates.add(fallbackFee);
+      }
+    }
+
+    if (candidates.size > 0) {
+      const queue = byPayer.get(payer) ?? [];
+      queue.push(candidates);
+      byPayer.set(payer, queue);
+    }
+  }
+
+  return byPayer;
+}
+
+export function consumeMatchingGasPayment(
+  gasPaymentsByAddress: Map<string, Set<string>[]>,
+  address: string,
+  rawAmount: string,
+): boolean {
+  const queue = gasPaymentsByAddress.get(address);
+  if (!queue || queue.length === 0) {
+    return false;
+  }
+
+  const normalizedAmount = String(rawAmount ?? "").trim();
+  const matchIndex = queue.findIndex((candidates) =>
+    candidates.has(normalizedAmount),
+  );
+  if (matchIndex === -1) {
+    return false;
+  }
+
+  queue.splice(matchIndex, 1);
+  return true;
+}
+
 function decodeTokenEvent(
   event: Event,
   eventIndex: number,
@@ -85,6 +171,51 @@ function buildTransferMetadata(
   return metadata;
 }
 
+const IGNORED_DUST_PING_PONG_PAIRS: ReadonlyArray<{
+  tokenSymbol: string;
+  rawAmount: string;
+  addresses: ReadonlySet<string>;
+}> = [
+  {
+    tokenSymbol: "KCAL",
+    rawAmount: "500000", // 0.00005 KCAL
+    addresses: new Set([
+      "P2KCeb65Fa8Rhfjjfroh5iA4K6jTEqKuYWfe8LnpeYBEx26",
+      "P2KFindrbe7eu3Z3CJdXh7CYwmfcobLtF38P5qvqLSJrcLK",
+    ]),
+  },
+];
+
+/**
+ * Excludes repetitive dust ping-pong transfers between specific bot pairs
+ * without suppressing regular transfers or unrelated wallet traffic.
+ */
+export function isIgnoredDustPingPongTransfer(transfer: {
+  tokenSymbol: string;
+  fromAddress: string;
+  toAddress: string;
+  amount: string;
+}): boolean {
+  const tokenSymbol = String(transfer.tokenSymbol ?? "")
+    .trim()
+    .toUpperCase();
+  const fromAddress = String(transfer.fromAddress ?? "").trim();
+  const toAddress = String(transfer.toAddress ?? "").trim();
+  const rawAmount = String(transfer.amount ?? "").trim();
+
+  if (!fromAddress || !toAddress || fromAddress === toAddress) {
+    return false;
+  }
+
+  return IGNORED_DUST_PING_PONG_PAIRS.some(
+    (rule) =>
+      rule.tokenSymbol === tokenSymbol &&
+      rule.rawAmount === rawAmount &&
+      rule.addresses.has(fromAddress) &&
+      rule.addresses.has(toAddress),
+  );
+}
+
 function pairTransferEvents(tx: TransactionData): ParsedTransfer[] {
   const transfers: ParsedTransfer[] = [];
   const pendingSends = new Map<string, TokenEventMatch[]>();
@@ -118,6 +249,17 @@ function pairTransferEvents(tx: TransactionData): ParsedTransfer[] {
     const matchingSend = pendingSends.get(key)?.shift();
 
     if (!matchingSend) {
+      continue;
+    }
+
+    if (
+      isIgnoredDustPingPongTransfer({
+        tokenSymbol: decodedEvent.symbol,
+        fromAddress: matchingSend.event.address,
+        toAddress: decodedEvent.event.address,
+        amount: decodedEvent.value,
+      })
+    ) {
       continue;
     }
 
@@ -158,6 +300,7 @@ function collectBalanceTouches(tx: TransactionData): ParsedBalanceTouch[] {
   }
 
   const txEvents = tx.events ?? [];
+  const gasPaymentsByAddress = extractGasPaymentAmounts(tx);
 
   for (const [eventIndex, event] of txEvents.entries()) {
     if (!isTokenSupplyEvent(event)) {
@@ -169,12 +312,26 @@ function collectBalanceTouches(tx: TransactionData): ParsedBalanceTouch[] {
       continue;
     }
 
-    const reason = event.kind.toLowerCase() === "tokenburn" ? "burn" : "mint";
     const address = String(event.address ?? "").trim();
 
     if (!address) {
       continue;
     }
+
+    const isBurn = event.kind.toLowerCase() === "tokenburn";
+    const isGasFee =
+      isBurn &&
+      decodedEvent.symbol.toUpperCase() === "KCAL" &&
+      consumeMatchingGasPayment(
+        gasPaymentsByAddress,
+        address,
+        decodedEvent.value,
+      );
+    const reason: ParsedBalanceTouch["reason"] = isGasFee
+      ? "gas_fee"
+      : isBurn
+        ? "burn"
+        : "mint";
 
     const key = `${decodedEvent.symbol}:${address}:${reason}`;
     if (!touches.has(key)) {
@@ -194,6 +351,7 @@ function collectBalanceTouches(tx: TransactionData): ParsedBalanceTouch[] {
 function collectLedgerEvents(tx: TransactionData): ParsedTokenLedgerEvent[] {
   const ledgerEvents: ParsedTokenLedgerEvent[] = [];
   const txEvents = tx.events ?? [];
+  const gasPaymentsByAddress = extractGasPaymentAmounts(tx);
 
   for (const [eventIndex, event] of txEvents.entries()) {
     if (!isTokenSupplyEvent(event)) {
@@ -211,8 +369,20 @@ function collectLedgerEvents(tx: TransactionData): ParsedTokenLedgerEvent[] {
     }
 
     const timestampSeconds = Number(tx.timestamp ?? 0);
-    const eventKind =
-      event.kind.toLowerCase() === "tokenburn" ? "burn" : "mint";
+    const isBurn = event.kind.toLowerCase() === "tokenburn";
+    const isGasFee =
+      isBurn &&
+      decodedEvent.symbol.toUpperCase() === "KCAL" &&
+      consumeMatchingGasPayment(
+        gasPaymentsByAddress,
+        address,
+        decodedEvent.value,
+      );
+    const eventKind: ParsedTokenLedgerEvent["eventKind"] = isGasFee
+      ? "gas_fee"
+      : isBurn
+        ? "burn"
+        : "mint";
 
     ledgerEvents.push({
       eventIndex,
@@ -222,7 +392,9 @@ function collectLedgerEvents(tx: TransactionData): ParsedTokenLedgerEvent[] {
       tokenSymbol: decodedEvent.symbol,
       chainName: decodedEvent.chainName,
       address,
-      relatedAddress: String(event.contract ?? "").trim() || null,
+      relatedAddress: isGasFee
+        ? "gas"
+        : String(event.contract ?? "").trim() || null,
       eventKind,
       amount: decodedEvent.value,
       metadata: {
@@ -231,6 +403,7 @@ function collectLedgerEvents(tx: TransactionData): ParsedTokenLedgerEvent[] {
         state: tx.state,
         contract: event.contract,
         eventKinds: [event.kind],
+        ...(isGasFee ? { gasFee: true } : {}),
         ...(syncConfig.captureRawEvents ? { rawEvents: [event] } : {}),
       },
     });
