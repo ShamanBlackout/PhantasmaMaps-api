@@ -1,6 +1,10 @@
 import type { Request, Response, Express } from "express";
 import { handleRouteError, sendSuccess } from "../http/responses";
-import { type ApiServerDeps, tokenPriceService } from "../http/deps";
+import {
+  type ApiServerDeps,
+  saturnTradesService,
+  tokenPriceService,
+} from "../http/deps";
 import {
   clampInt,
   isValidAddress,
@@ -318,4 +322,38 @@ export function registerTokenRoutes(app: Express, deps: ApiServerDeps): void {
       }
     },
   );
+
+  app.get("/saturn/trades", async (request: Request, response: Response) => {
+    try {
+      const rawToken =
+        request.query.token ?? request.query.tokenSymbol ?? "";
+      const tokenSymbol = String(rawToken).trim().toUpperCase();
+      if (tokenSymbol && !isValidTokenSymbol(tokenSymbol)) {
+        throw new ApiError(
+          400,
+          "TOKEN_SYMBOL_INVALID",
+          "token query parameter is invalid",
+          { tokenSymbol },
+        );
+      }
+
+      const limit = clampInt(
+        readPositiveInt(String(request.query.limit ?? ""), 20),
+        1,
+        50,
+      );
+      const getSaturnTrades =
+        deps.getSaturnTradesImpl ?? saturnTradesService.getRecentTrades;
+      const result = await getSaturnTrades({
+        tokenSymbol: tokenSymbol || undefined,
+        limit,
+      });
+
+      sendSuccess(request, response, result, {
+        source: result.source ?? "none",
+      });
+    } catch (error: unknown) {
+      handleRouteError(response, error);
+    }
+  });
 }

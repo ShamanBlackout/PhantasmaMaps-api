@@ -47,6 +47,7 @@ test("top mover query reconciles rolling transactions against node balances and 
   assert.match(queryText, /to_address ~ '\^\[PS\]/);
   assert.match(queryText, /from_address ~ '\^\[PS\]/);
   assert.match(queryText, /COALESCE\(t\.event_kind, 'transfer'\)/);
+  assert.match(queryText, /event_kind IN \('burn', 'gas_fee'\)/);
   assert.match(queryText, /LEFT JOIN nodes n/);
   assert.match(queryText, /w\.raw_delta > GREATEST\(0::numeric, n\.balance_normalized\)/);
   assert.match(queryText, /ELSE NULL\s+END AS delta_pct/);
@@ -111,12 +112,13 @@ test("refreshTokenAnalyticsForDate handles event_kind, missing metadata, and wal
 
   assert.ok(incrementalInsert);
   assert.match(incrementalInsert, /COALESCE\(event_kind, 'transfer'\) = 'mint'/);
-  assert.match(incrementalInsert, /COALESCE\(event_kind, 'transfer'\) = 'burn'/);
+  assert.match(incrementalInsert, /COALESCE\(event_kind, 'transfer'\) IN \('burn', 'gas_fee'\)/);
   assert.match(incrementalInsert, /to_address ~ '\^\[PS\]/);
   assert.match(incrementalInsert, /COALESCE\(n\.label_type, n\.label\)/);
 
   assert.ok(fullInsert);
   assert.match(fullInsert, /COALESCE\(event_kind, 'transfer'\) = 'mint'/);
+  assert.match(fullInsert, /COALESCE\(event_kind, 'transfer'\) IN \('burn', 'gas_fee'\)/);
   assert.match(fullInsert, /MIN\(timestamp\) AS first_seen_at/);
 
   assert.ok(activityInsert);
@@ -129,6 +131,9 @@ test("refreshTokenAnalyticsForDate handles event_kind, missing metadata, and wal
     /COALESCE\(\s*\(\s*SELECT current_supply_normalized::numeric/s,
   );
   assert.match(metricsInsert, /COALESCE\(event_kind, 'transfer'\) = 'transfer'/);
+  assert.match(metricsInsert, /COALESCE\(event_kind, 'transfer'\) = 'gas_fee'/);
+  assert.match(metricsInsert, /gas_fee_count/);
+  assert.match(metricsInsert, /gas_fee_volume/);
   assert.match(metricsInsert, /MAX\(holder_total\) > 1 AND MAX\(balance_total\) > 0/);
   assert.match(metricsInsert, /LEAST\(\s*1::numeric,\s*GREATEST\(\s*0::numeric/s);
 });

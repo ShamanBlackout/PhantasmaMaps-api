@@ -965,3 +965,37 @@ test("GET /tokens intersects saturnTokens with tracked items and tolerates Satur
   assert.deepEqual(fallbackRes.body?.data?.items, ["SOUL", "KCAL"]);
   assert.equal(fallbackRes.body?.data?.saturnTokens, undefined);
 });
+
+test("GET /saturn/trades returns envelope and validates token query param", async () => {
+  const deps = createDeps();
+  deps.getSaturnTradesImpl = async ({ tokenSymbol, limit }) => ({
+    source: "onchain" as const,
+    fetchedAt: "2026-12-01T18:30:00.000Z",
+    items: [
+      {
+        id: "0xSWAP:P2K",
+        txHash: "0xSWAP",
+        timestamp: "2026-12-01T18:29:00.000Z",
+        trader: "P2K",
+        tokenIn: tokenSymbol || "KCAL",
+        amountIn: 1200,
+        tokenOut: "SOUL",
+        amountOut: 25,
+        valueUsd: null,
+        kind: "swap" as const,
+        source: "onchain" as const,
+      },
+    ].slice(0, limit),
+  });
+
+  const app = createApiApp(deps);
+  const okRes = await request(app).get("/saturn/trades?limit=10");
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body?.data?.source, "onchain");
+  assert.equal(okRes.body?.data?.items?.length, 1);
+  assert.equal(okRes.body?.data?.items?.[0]?.tokenOut, "SOUL");
+
+  const invalidRes = await request(app).get("/saturn/trades?token=bad$sym");
+  assert.equal(invalidRes.status, 400);
+  assert.equal(invalidRes.body?.error?.code, "TOKEN_SYMBOL_INVALID");
+});

@@ -30,6 +30,12 @@ import {
   createTokenPriceService,
   parseCoinGeckoIds,
 } from "../priceService";
+import {
+  type SaturnTradesResult,
+  createSaturnTradesService,
+  getRecentSaturnOnChainTrades,
+  parseSaturnPoolAddresses,
+} from "../saturnTradesService";
 import { apiConfig } from "../phantasma.config";
 import { createPhantasmaRpcClient } from "../rpcClient";
 import { cacheMiddleware, getCacheStats } from "../responseCache";
@@ -108,6 +114,10 @@ export type ApiServerDeps = {
   }) => Promise<unknown>;
   getTokenPriceImpl?: (tokenSymbol: string) => Promise<TokenPriceQuote>;
   getSaturnListedTokensImpl?: () => Promise<string[]>;
+  getSaturnTradesImpl?: (options: {
+    tokenSymbol?: string;
+    limit?: number;
+  }) => Promise<SaturnTradesResult>;
   getAvailableTokenIconSymbolsImpl?: () => Promise<string[]>;
   getTokenIconImpl?: (tokenSymbol: string) => Promise<string | null>;
   searchTokenHoldersImpl?: typeof searchTokenHolders;
@@ -128,6 +138,18 @@ export const tokenPriceService = createTokenPriceService({
   coingeckoIds: parseCoinGeckoIds(apiConfig.priceCoingeckoIds),
   freshTtlMs: apiConfig.priceCacheTtlMs,
   staleMaxMs: apiConfig.priceStaleMaxMs,
+});
+
+export const saturnTradesService = createSaturnTradesService({
+  saturnxBaseUrl: apiConfig.priceSaturnxBaseUrl,
+  saturnxNetwork: apiConfig.priceSaturnxNetwork,
+  onChainFallbackImpl: (opts) =>
+    getRecentSaturnOnChainTrades({
+      ...opts,
+      poolAddresses: parseSaturnPoolAddresses(
+        process.env.SATURN_POOL_ADDRESSES,
+      ),
+    }),
 });
 
 export const defaultDeps: ApiServerDeps = {
@@ -154,6 +176,7 @@ export const defaultDeps: ApiServerDeps = {
   getLabeledNodesImpl: getLabeledNodes,
   getTokenPriceImpl: tokenPriceService.getQuote,
   getSaturnListedTokensImpl: tokenPriceService.getSaturnListedTokens,
+  getSaturnTradesImpl: saturnTradesService.getRecentTrades,
   getAvailableTokenIconSymbolsImpl: getAvailableTokenIconSymbols,
   getTokenIconImpl: getTokenIcon,
   searchTokenHoldersImpl: searchTokenHolders,
