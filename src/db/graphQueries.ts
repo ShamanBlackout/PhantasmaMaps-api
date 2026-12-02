@@ -634,30 +634,160 @@ export async function getAddressSubgraph(
   return subgraphResult;
 }
 
+export type AddressActivityPoint = {
+  date: string;
+  txCount: number;
+  volume: number;
+  incomingTxCount: number;
+  outgoingTxCount: number;
+  incomingVolume: number;
+  outgoingVolume: number;
+  netFlow: number;
+};
+
 export async function getAddressActivity(
   tokenSymbol: string,
   address: string,
   days: number,
-): Promise<{ date: string; txCount: number; volume: number }[]> {
-  const result = await queryReadWithRetry(
+): Promise<AddressActivityPoint[]> {
+  const safeDays = Math.max(1, Math.min(365, Math.floor(Number(days) || 30)));
+  const rollupResult = await queryReadWithRetry<{
+    date: string;
+    tx_count: string | number;
+    volume: string | number;
+    incoming_tx_count: string | number;
+    outgoing_tx_count: string | number;
+    incoming_volume: string | number;
+    outgoing_volume: string | number;
+    net_flow: string | number;
+  }>(
     `SELECT
-       date_trunc('day', timestamp)::date::text AS date,
-       COUNT(*) AS tx_count,
-       COALESCE(SUM(amount_normalized), 0) AS volume
-     FROM transactions
+       bucket_date::text AS date,
+       (COALESCE(incoming_tx_count, 0) + COALESCE(outgoing_tx_count, 0))::integer AS tx_count,
+       (COALESCE(incoming_volume, 0::numeric) + COALESCE(outgoing_volume, 0::numeric))::double precision AS volume,
+       COALESCE(incoming_tx_count, 0)::integer AS incoming_tx_count,
+       COALESCE(outgoing_tx_count, 0)::integer AS outgoing_tx_count,
+       COALESCE(incoming_volume, 0::numeric)::double precision AS incoming_volume,
+       COALESCE(outgoing_volume, 0::numeric)::double precision AS outgoing_volume,
+       COALESCE(net_flow, 0::numeric)::double precision AS net_flow
+     FROM public.wallet_daily_activity
      WHERE token_symbol = $1
-       AND (from_address = $2 OR to_address = $2)
-       AND timestamp >= NOW() - ($3 || ' days')::interval
-     GROUP BY date_trunc('day', timestamp)::date
-     ORDER BY date_trunc('day', timestamp)::date ASC`,
-    [tokenSymbol, address, days],
+       AND address = $2
+       AND bucket_date >= ((NOW() AT TIME ZONE 'UTC')::date - ($3::integer - 1))
+     ORDER BY bucket_date ASC`,
+    [tokenSymbol, address, safeDays],
+    "get_address_activity_rollup",
+  );
+
+  if (rollupResult.rows.length > 0) {
+    return rollupResult.rows.map((row) => ({
+      date: String(row.date),
+      txCount: Number(row.tx_count ?? 0),
+      volume: Number(row.volume ?? 0),
+      incomingTxCount: Number(row.incoming_tx_count ?? 0),
+      outgoingTxCount: Number(row.outgoing_tx_count ?? 0),
+      incomingVolume: Number(row.incoming_volume ?? 0),
+      outgoingVolume: Number(row.outgoing_volume ?? 0),
+      netFlow: Number(row.net_flow ?? 0),
+    }));
+  }
+
+  const fallbackResult = await queryReadWithRetry<{
+    date: string;
+    tx_count: string | number;
+    volume: string | number;
+    incoming_tx_count: string | number;
+    outgoing_tx_count: string | number;
+    incoming_volume: string | number;
+    outgoing_volume: string | number;
+    net_flow: string | number;
+  }>(
+    `WITH scoped AS (
+       SELECT
+         date_trunc('day', timestamp AT TIME ZONE 'UTC')::date AS bucket_date,
+         COALESCE(event_kind, 'transfer') AS event_kind,
+         from_address,
+         to_address,
+         COALESCE(amount_normalized, 0::numeric) AS amount_normalized
+       FROM public.transactions
+       WHERE token_symbol = $1
+         AND (from_address = $2 OR to_address = $2)
+         AND COALESCE(event_kind, 'transfer') <> 'gas_fee'
+         AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($3::integer - 1))::timestamp AT TIME ZONE 'UTC'
+     )
+     SELECT
+       bucket_date::text AS date,
+       COUNT(*)::integer AS tx_count,
+       COALESCE(SUM(amount_normalized), 0::numeric)::double precision AS volume,
+       COUNT(*) FILTER (
+         WHERE to_address = $2
+           AND (
+             event_kind = 'mint'
+             OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+           )
+       )::integer AS incoming_tx_count,
+       COUNT(*) FILTER (
+         WHERE from_address = $2
+           AND (
+             event_kind = 'burn'
+             OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+           )
+       )::integer AS outgoing_tx_count,
+       COALESCE(SUM(
+         CASE
+           WHEN to_address = $2
+             AND (
+               event_kind = 'mint'
+               OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+             )
+           THEN amount_normalized
+           ELSE 0::numeric
+         END
+       ), 0::numeric)::double precision AS incoming_volume,
+       COALESCE(SUM(
+         CASE
+           WHEN from_address = $2
+             AND (
+               event_kind = 'burn'
+               OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+             )
+           THEN amount_normalized
+           ELSE 0::numeric
+         END
+       ), 0::numeric)::double precision AS outgoing_volume,
+       COALESCE(SUM(
+         CASE
+           WHEN to_address = $2
+             AND (
+               event_kind = 'mint'
+               OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+             )
+           THEN amount_normalized
+           WHEN from_address = $2
+             AND (
+               event_kind = 'burn'
+               OR (event_kind = 'transfer' AND from_address IS DISTINCT FROM to_address)
+             )
+           THEN -amount_normalized
+           ELSE 0::numeric
+         END
+       ), 0::numeric)::double precision AS net_flow
+     FROM scoped
+     GROUP BY bucket_date
+     ORDER BY bucket_date ASC`,
+    [tokenSymbol, address, safeDays],
     "get_address_activity",
   );
 
-  return result.rows.map((row) => ({
+  return fallbackResult.rows.map((row) => ({
     date: String(row.date),
-    txCount: Number(row.tx_count),
-    volume: Number(row.volume),
+    txCount: Number(row.tx_count ?? 0),
+    volume: Number(row.volume ?? 0),
+    incomingTxCount: Number(row.incoming_tx_count ?? 0),
+    outgoingTxCount: Number(row.outgoing_tx_count ?? 0),
+    incomingVolume: Number(row.incoming_volume ?? 0),
+    outgoingVolume: Number(row.outgoing_volume ?? 0),
+    netFlow: Number(row.net_flow ?? 0),
   }));
 }
 

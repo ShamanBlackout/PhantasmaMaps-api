@@ -90,7 +90,7 @@ interface DryRunSummaryByToken {
   labeledCount: number;
 }
 
-interface LabelingDryRunOutput {
+export interface LabelingDryRunOutput {
   metadata: {
     timestamp: string;
     windowDays: number | null;
@@ -1362,76 +1362,62 @@ function selectTopCandidates(
   });
 }
 
-async function runLabelingDryRun(): Promise<void> {
-  const parsedDays = readOptionalIntArgAny(["label-days", "days"]);
-  const windowDays = parsedDays === null ? 0 : parsedDays;
-  const allTime =
-    readBooleanArgAny(["label-all-time", "all-time"]) || windowDays === 0;
-  const effectiveWindowDays = allTime ? null : windowDays;
-  const tokenFilter =
-    readOptionalStringArgAny(["label-token", "token"])?.toUpperCase() ?? null;
-  const topLimitPerToken =
-    readOptionalIntArgAny(["label-limit", "limit"]) ?? 25;
-  const persistScores = readBooleanArgAny([
-    "label-persist-scores",
-    "persist-scores",
-  ]);
-  const applyLabels = readBooleanArgAny(["label-apply", "apply-labels"]);
-  const includeNormalLabels = readBooleanArgAny([
-    "label-include-normal",
-    "include-normal",
-  ]);
-  const protectManualLabels = !readBooleanArgAny([
-    "label-overwrite-manual",
-    "overwrite-manual",
-  ]);
-  const minConfidence = clamp(
-    readOptionalNumberArgAny(["label-min-confidence", "min-confidence"]) ??
-      0.75,
-    0,
-    1,
-  );
-  const maxUpdates =
-    readOptionalIntArgAny(["label-max-updates", "max-updates"]) ?? 500;
-  const labelSource =
-    readOptionalStringArgAny(["label-source"]) ?? DEFAULT_LABEL_SOURCE;
-  const labelVersion =
-    readOptionalStringArgAny(["label-version"]) ?? DEFAULT_LABEL_VERSION;
-  const clearStaleLabels = !readBooleanArgAny([
-    "label-keep-stale",
-    "keep-stale",
-  ]);
-  const rubricGuards: RubricGuards = {
-    minPopulation:
-      readOptionalIntArgAny(["label-min-population", "min-population"]) ??
-      DEFAULT_RUBRIC_GUARDS.minPopulation,
-    minDirectionalTx:
-      readOptionalIntArgAny(["label-min-tx", "min-tx"]) ??
-      DEFAULT_RUBRIC_GUARDS.minDirectionalTx,
-    minCounterparties:
-      readOptionalIntArgAny([
-        "label-min-counterparties",
-        "min-counterparties",
-      ]) ?? DEFAULT_RUBRIC_GUARDS.minCounterparties,
+export type LabelingRunOptions = {
+  effectiveWindowDays: number | null;
+  tokenFilter: string | null;
+  topLimitPerToken: number;
+  persistScores: boolean;
+  applyLabels: boolean;
+  includeNormalLabels: boolean;
+  protectManualLabels: boolean;
+  minConfidence: number;
+  maxUpdates: number;
+  labelSource: string;
+  labelVersion: string;
+  clearStaleLabels: boolean;
+  rubricGuards: RubricGuards;
+  changedBy: string;
+  batchTokens: boolean;
+  queryTimeoutMs: number;
+  writeOutputFile: boolean;
+};
+
+export async function executeLabelingPipeline(
+  rawOptions: Partial<LabelingRunOptions> = {},
+): Promise<LabelingDryRunOutput> {
+  const effectiveWindowDays =
+    rawOptions.effectiveWindowDays === undefined
+      ? null
+      : rawOptions.effectiveWindowDays;
+  const tokenFilter = rawOptions.tokenFilter?.toUpperCase() ?? null;
+  const topLimitPerToken = rawOptions.topLimitPerToken ?? 25;
+  const persistScores = Boolean(rawOptions.persistScores);
+  const applyLabels = Boolean(rawOptions.applyLabels);
+  const includeNormalLabels = Boolean(rawOptions.includeNormalLabels);
+  const protectManualLabels = rawOptions.protectManualLabels ?? true;
+  const minConfidence = clamp(rawOptions.minConfidence ?? 0.75, 0, 1);
+  const maxUpdates = Math.max(1, Math.floor(rawOptions.maxUpdates ?? 500));
+  const labelSource = rawOptions.labelSource ?? DEFAULT_LABEL_SOURCE;
+  const labelVersion = rawOptions.labelVersion ?? DEFAULT_LABEL_VERSION;
+  const clearStaleLabels = rawOptions.clearStaleLabels ?? true;
+  const rubricGuards: RubricGuards = rawOptions.rubricGuards ?? {
+    ...DEFAULT_RUBRIC_GUARDS,
   };
-  const changedBy =
-    readOptionalStringArgAny(["label-changed-by", "changed-by"]) ??
-    "labelingDryRun";
-  const disableBatching = readBooleanArgAny([
-    "label-disable-batch-tokens",
-    "disable-batch-tokens",
-  ]);
-  const batchTokens = tokenFilter === null && !disableBatching;
+  const changedBy = rawOptions.changedBy ?? "labelingDryRun";
+  const batchTokens =
+    rawOptions.batchTokens !== undefined
+      ? rawOptions.batchTokens
+      : tokenFilter === null;
   const queryTimeoutMs = Math.max(
     30_000,
-    readOptionalIntArgAny(["label-query-timeout-ms", "query-timeout-ms"]) ??
-      300_000,
+    rawOptions.queryTimeoutMs ?? 300_000,
   );
+  const writeOutputFile = rawOptions.writeOutputFile ?? false;
 
   console.log(
-    `Labeling dry-run started (window=${
+    `Labeling run started (window=${
       effectiveWindowDays === null ? "all-time" : `${effectiveWindowDays}d`
-    }, token=${tokenFilter ?? "all"}, top-per-token=${topLimitPerToken}, persist-scores=${persistScores}, apply=${applyLabels}, batchTokens=${batchTokens}, queryTimeoutMs=${queryTimeoutMs})`,
+    }, token=${tokenFilter ?? "all"}, top-per-token=${topLimitPerToken}, persist-scores=${persistScores}, apply=${applyLabels}, batchTokens=${batchTokens}, changedBy=${changedBy}, queryTimeoutMs=${queryTimeoutMs})`,
   );
 
   const fetchResult = await fetchLabelingCandidates({
@@ -1511,9 +1497,13 @@ async function runLabelingDryRun(): Promise<void> {
     topCandidates,
   };
 
-  fs.writeFileSync(OUTPUT_FILE, JSON.stringify(output, null, 2), "utf-8");
+  if (writeOutputFile) {
+    fs.writeFileSync(OUTPUT_FILE, JSON.stringify(output, null, 2), "utf-8");
+    console.log(`Labeling dry-run complete. Results written to ${OUTPUT_FILE}`);
+  } else {
+    console.log("Labeling run complete.");
+  }
 
-  console.log(`Labeling dry-run complete. Results written to ${OUTPUT_FILE}`);
   console.log(`Total addresses scored: ${output.metadata.totalCandidates}`);
   if (batchTokens) {
     console.log(`Token batches processed: ${output.metadata.tokensProcessed}`);
@@ -1538,13 +1528,108 @@ async function runLabelingDryRun(): Promise<void> {
       `  ${token.tokenSymbol}: scored=${token.addressesScored}, highIn=${token.highInboundCount}, highOut=${token.highOutboundCount}, hubReceiver=${token.hubReceiverCount}, dist=${token.distributorCount}, hub=${token.hubCount}, vault=${token.vaultCount}, whaleAcc=${token.whaleAccumulatorCount}, whaleDist=${token.whaleDistributorCount}, trader=${token.activeTraderCount}, contract=${token.smartContractCount}, labeled=${token.labeledCount}${token.belowMinPopulation ? " (below min population)" : ""}`,
     );
   }
+
+  return output;
 }
 
-runLabelingDryRun()
-  .catch((error: unknown) => {
-    console.error("Labeling dry-run failed", error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    await closeDatabasePool();
+async function runLabelingDryRun(): Promise<void> {
+  const parsedDays = readOptionalIntArgAny(["label-days", "days"]);
+  const windowDays = parsedDays === null ? 0 : parsedDays;
+  const allTime =
+    readBooleanArgAny(["label-all-time", "all-time"]) || windowDays === 0;
+  const effectiveWindowDays = allTime ? null : windowDays;
+  const tokenFilter =
+    readOptionalStringArgAny(["label-token", "token"])?.toUpperCase() ?? null;
+  const topLimitPerToken =
+    readOptionalIntArgAny(["label-limit", "limit"]) ?? 25;
+  const persistScores = readBooleanArgAny([
+    "label-persist-scores",
+    "persist-scores",
+  ]);
+  const applyLabels = readBooleanArgAny(["label-apply", "apply-labels"]);
+  const includeNormalLabels = readBooleanArgAny([
+    "label-include-normal",
+    "include-normal",
+  ]);
+  const protectManualLabels = !readBooleanArgAny([
+    "label-overwrite-manual",
+    "overwrite-manual",
+  ]);
+  const minConfidence = clamp(
+    readOptionalNumberArgAny(["label-min-confidence", "min-confidence"]) ??
+      0.75,
+    0,
+    1,
+  );
+  const maxUpdates =
+    readOptionalIntArgAny(["label-max-updates", "max-updates"]) ?? 500;
+  const labelSource =
+    readOptionalStringArgAny(["label-source"]) ?? DEFAULT_LABEL_SOURCE;
+  const labelVersion =
+    readOptionalStringArgAny(["label-version"]) ?? DEFAULT_LABEL_VERSION;
+  const clearStaleLabels = !readBooleanArgAny([
+    "label-keep-stale",
+    "keep-stale",
+  ]);
+  const rubricGuards: RubricGuards = {
+    minPopulation:
+      readOptionalIntArgAny(["label-min-population", "min-population"]) ??
+      DEFAULT_RUBRIC_GUARDS.minPopulation,
+    minDirectionalTx:
+      readOptionalIntArgAny(["label-min-tx", "min-tx"]) ??
+      DEFAULT_RUBRIC_GUARDS.minDirectionalTx,
+    minCounterparties:
+      readOptionalIntArgAny([
+        "label-min-counterparties",
+        "min-counterparties",
+      ]) ?? DEFAULT_RUBRIC_GUARDS.minCounterparties,
+  };
+  const changedBy =
+    readOptionalStringArgAny(["label-changed-by", "changed-by"]) ??
+    "labelingDryRun";
+  const disableBatching = readBooleanArgAny([
+    "label-disable-batch-tokens",
+    "disable-batch-tokens",
+  ]);
+  const batchTokens = tokenFilter === null && !disableBatching;
+  const queryTimeoutMs = Math.max(
+    30_000,
+    readOptionalIntArgAny(["label-query-timeout-ms", "query-timeout-ms"]) ??
+      300_000,
+  );
+
+  await executeLabelingPipeline({
+    effectiveWindowDays,
+    tokenFilter,
+    topLimitPerToken,
+    persistScores,
+    applyLabels,
+    includeNormalLabels,
+    protectManualLabels,
+    minConfidence,
+    maxUpdates,
+    labelSource,
+    labelVersion,
+    clearStaleLabels,
+    rubricGuards,
+    changedBy,
+    batchTokens,
+    queryTimeoutMs,
+    writeOutputFile: true,
   });
+}
+
+const isDirectCliInvocation =
+  Boolean(process.argv[1]) &&
+  /labelingDryRun\.(ts|js|mjs|cjs)$/i.test(path.basename(process.argv[1]));
+
+if (isDirectCliInvocation) {
+  runLabelingDryRun()
+    .catch((error: unknown) => {
+      console.error("Labeling dry-run failed", error);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      await closeDatabasePool();
+    });
+}

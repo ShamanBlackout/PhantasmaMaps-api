@@ -82,11 +82,7 @@ export type ApiServerDeps = {
     options: { includeTopHoldersLimit: number; edgeLimit?: number },
   ) => Promise<unknown>;
   getTransactionsPageImpl: typeof getTransactionsPage;
-  getAddressActivityImpl: (
-    tokenSymbol: string,
-    address: string,
-    days: number,
-  ) => Promise<unknown[]>;
+  getAddressActivityImpl: typeof getAddressActivity;
   refreshTokenAnalyticsForDateImpl: (
     tokenSymbol: string,
     bucketDate?: Date,

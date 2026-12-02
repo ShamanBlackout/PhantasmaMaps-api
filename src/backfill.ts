@@ -5,6 +5,7 @@ import {
   syncTransactionAmountsNormalized,
 } from "./database";
 import { runBackfillSync } from "./syncService";
+import { maybeRunMonthlyLabeling } from "./monthlyLabelingScheduler";
 
 function readNumber(name: string, fallback: number): number {
   const rawValue = process.env[name];
@@ -66,6 +67,14 @@ async function runContinuousBackfill(): Promise<void> {
       await runNormalizationPasses();
     } catch (error: unknown) {
       console.error("Backfill cycle failed", error);
+    }
+
+    if (!shouldStop) {
+      try {
+        await maybeRunMonthlyLabeling();
+      } catch (error: unknown) {
+        console.error("Monthly labeling check failed", error);
+      }
     }
 
     if (!shouldStop) {

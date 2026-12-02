@@ -65,6 +65,32 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
       const counterparty = request.query.counterparty
         ? String(request.query.counterparty).trim()
         : undefined;
+      const eventKindRaw = String(request.query.eventKind ?? "")
+        .trim()
+        .toLowerCase();
+      let eventKind: "transfer" | "mint" | "burn" | "gas_fee" | undefined;
+      if (eventKindRaw && eventKindRaw !== "all") {
+        if (
+          eventKindRaw === "transfer" ||
+          eventKindRaw === "mint" ||
+          eventKindRaw === "burn" ||
+          eventKindRaw === "gas_fee"
+        ) {
+          eventKind = eventKindRaw;
+        } else {
+          throw new ApiError(
+            400,
+            "EVENT_KIND_INVALID",
+            "eventKind query parameter must be transfer, mint, burn, gas_fee, or all",
+            { eventKind: request.query.eventKind },
+          );
+        }
+      }
+      const includeGasFeesRaw = String(request.query.includeGasFees ?? "")
+        .trim()
+        .toLowerCase();
+      const includeGasFees =
+        includeGasFeesRaw === "true" || includeGasFeesRaw === "1";
       const startTime = readOptionalIsoDate(
         request.query.startTime ? String(request.query.startTime) : undefined,
       );
@@ -142,6 +168,8 @@ export function registerListRoutes(app: Express, deps: ApiServerDeps): void {
         toBlock,
         direction,
         counterparty,
+        eventKind,
+        includeGasFees,
         startTime,
         endTime,
         minAmount,

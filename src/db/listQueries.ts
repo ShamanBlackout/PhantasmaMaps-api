@@ -50,6 +50,8 @@ export async function getTransactionsPage(options: {
   toBlock?: number;
   direction?: "from" | "to";
   counterparty?: string;
+  eventKind?: "transfer" | "mint" | "burn" | "gas_fee";
+  includeGasFees?: boolean;
   startTime?: Date;
   endTime?: Date;
   minAmount?: number;
@@ -88,19 +90,52 @@ export async function getTransactionsPage(options: {
     filters.push(`from_address = $${addressParamIndex}`);
   }
 
+  if (options.eventKind) {
+    values.push(options.eventKind);
+    filters.push(`COALESCE(event_kind, 'transfer') = $${values.length}`);
+  } else if (!options.includeGasFees) {
+    filters.push(`COALESCE(event_kind, 'transfer') <> 'gas_fee'`);
+  }
+
   if (options.counterparty) {
     values.push(`%${options.counterparty}%`);
+    const counterpartyParam = `$${values.length}`;
     if (addressParamIndex !== null) {
       filters.push(
         `(
-          (from_address = $${addressParamIndex} AND to_address ILIKE $${values.length})
+          (from_address = $${addressParamIndex} AND (
+            to_address ILIKE ${counterpartyParam}
+            OR EXISTS (
+              SELECT 1 FROM public.nodes n
+              WHERE n.token_symbol = public.transactions.token_symbol
+                AND n.address = public.transactions.to_address
+                AND n.label ILIKE ${counterpartyParam}
+            )
+          ))
           OR
-          (to_address = $${addressParamIndex} AND from_address ILIKE $${values.length})
+          (to_address = $${addressParamIndex} AND (
+            from_address ILIKE ${counterpartyParam}
+            OR EXISTS (
+              SELECT 1 FROM public.nodes n
+              WHERE n.token_symbol = public.transactions.token_symbol
+                AND n.address = public.transactions.from_address
+                AND n.label ILIKE ${counterpartyParam}
+            )
+          ))
         )`,
       );
     } else {
       filters.push(
-        `(from_address ILIKE $${values.length} OR to_address ILIKE $${values.length})`,
+        `(
+          from_address ILIKE ${counterpartyParam}
+          OR to_address ILIKE ${counterpartyParam}
+          OR EXISTS (
+            SELECT 1 FROM public.nodes n
+            WHERE n.token_symbol = public.transactions.token_symbol
+              AND (n.address = public.transactions.from_address OR n.address = public.transactions.to_address)
+              AND n.label ILIKE ${counterpartyParam}
+          )
+        )`,
       );
     }
   }
@@ -216,6 +251,14 @@ export async function getTransactionsPage(options: {
 
   if (options.counterparty) {
     appliedFilters.counterparty = options.counterparty;
+  }
+
+  if (options.eventKind) {
+    appliedFilters.eventKind = options.eventKind;
+  }
+
+  if (options.includeGasFees) {
+    appliedFilters.includeGasFees = true;
   }
 
   if (options.startTime) {

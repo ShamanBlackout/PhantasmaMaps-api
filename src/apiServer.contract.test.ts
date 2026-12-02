@@ -999,3 +999,64 @@ test("GET /saturn/trades returns envelope and validates token query param", asyn
   assert.equal(invalidRes.status, 400);
   assert.equal(invalidRes.body?.error?.code, "TOKEN_SYMBOL_INVALID");
 });
+
+test("GET /transactions forwards eventKind & includeGasFees and validates eventKind", async () => {
+  const deps = createDeps();
+  const capturedCalls: Array<Record<string, unknown>> = [];
+  deps.getTransactionsPageImpl = async (options) => {
+    capturedCalls.push(options as unknown as Record<string, unknown>);
+    return { items: [], total: 0, page: 1, pageSize: 50 };
+  };
+
+  const app = createApiApp(deps);
+  const mintRes = await request(app).get(
+    "/transactions?token=SOUL&eventKind=mint&includeGasFees=true",
+  );
+  assert.equal(mintRes.status, 200);
+  assert.equal(capturedCalls[0]?.eventKind, "mint");
+  assert.equal(capturedCalls[0]?.includeGasFees, true);
+
+  const allRes = await request(app).get("/transactions?token=KCAL&eventKind=all");
+  assert.equal(allRes.status, 200);
+  assert.equal(capturedCalls[1]?.eventKind, undefined);
+  assert.equal(capturedCalls[1]?.includeGasFees, false);
+
+  const invalidRes = await request(app).get(
+    "/transactions?token=SOUL&eventKind=bogus",
+  );
+  assert.equal(invalidRes.status, 400);
+  assert.equal(invalidRes.body?.error?.code, "EVENT_KIND_INVALID");
+});
+
+test("GET /tokens/:tokenSymbol/activity/:address returns rollup metrics including flow breakdown", async () => {
+  const deps = createDeps();
+  deps.getAddressActivityImpl = async () => [
+    {
+      date: "2026-12-01",
+      txCount: 4,
+      volume: 1200,
+      incomingTxCount: 3,
+      outgoingTxCount: 1,
+      incomingVolume: 900,
+      outgoingVolume: 300,
+      netFlow: 600,
+    },
+  ];
+
+  const app = createApiApp(deps);
+  const res = await request(app).get(
+    "/tokens/SOUL/activity/P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF?days=30",
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body?.data?.items?.length, 1);
+  assert.deepEqual(res.body?.data?.items?.[0], {
+    date: "2026-12-01",
+    txCount: 4,
+    volume: 1200,
+    incomingTxCount: 3,
+    outgoingTxCount: 1,
+    incomingVolume: 900,
+    outgoingVolume: 300,
+    netFlow: 600,
+  });
+});
