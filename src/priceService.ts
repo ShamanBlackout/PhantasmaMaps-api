@@ -31,6 +31,7 @@ export type TokenPriceServiceOptions = {
   staleMaxMs?: number;
   requestTimeoutMs?: number;
   maxCacheEntries?: number;
+  saturnListedTokensFallbackImpl?: () => Promise<string[]>;
   now?: () => number;
 };
 
@@ -253,6 +254,7 @@ export function createTokenPriceService(
   const staleMaxMs = options.staleMaxMs ?? 60 * 60_000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 6_000;
   const maxCacheEntries = options.maxCacheEntries ?? 500;
+  const saturnListedTokensFallbackImpl = options.saturnListedTokensFallbackImpl;
   const now = options.now ?? Date.now;
 
   const cache = new Map<string, CacheEntry>();
@@ -409,6 +411,29 @@ export function createTokenPriceService(
       fetched = parseSaturnxListedTokens(payload);
     } catch {
       fetched = [];
+    }
+
+    if (fetched.length === 0 && saturnListedTokensFallbackImpl) {
+      try {
+        const fallbackTokens = await saturnListedTokensFallbackImpl();
+        const seen = new Set<string>();
+        const normalizedFallback: string[] = [];
+        for (const item of Array.isArray(fallbackTokens) ? fallbackTokens : []) {
+          const symbol = String(item ?? "").trim().toUpperCase();
+          if (
+            !symbol ||
+            !SATURN_SYMBOL_PATTERN.test(symbol) ||
+            seen.has(symbol)
+          ) {
+            continue;
+          }
+          seen.add(symbol);
+          normalizedFallback.push(symbol);
+        }
+        fetched = normalizedFallback;
+      } catch {
+        fetched = [];
+      }
     }
 
     const succeeded = fetched.length > 0;

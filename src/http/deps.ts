@@ -34,6 +34,7 @@ import {
   type SaturnTradesResult,
   createSaturnTradesService,
   getRecentSaturnOnChainTrades,
+  getSaturnOnChainListedTokens,
   parseSaturnPoolAddresses,
 } from "../saturnTradesService";
 import { apiConfig } from "../phantasma.config";
@@ -134,6 +135,10 @@ export const tokenPriceService = createTokenPriceService({
   coingeckoIds: parseCoinGeckoIds(apiConfig.priceCoingeckoIds),
   freshTtlMs: apiConfig.priceCacheTtlMs,
   staleMaxMs: apiConfig.priceStaleMaxMs,
+  saturnListedTokensFallbackImpl: () =>
+    getSaturnOnChainListedTokens({
+      poolAddresses: parseSaturnPoolAddresses(process.env.SATURN_POOL_ADDRESSES),
+    }),
 });
 
 export const saturnTradesService = createSaturnTradesService({

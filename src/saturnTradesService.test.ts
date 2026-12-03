@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   createSaturnTradesService,
+  getSaturnOnChainListedTokens,
   parseSaturnxTrades,
   reconstructOnChainSaturnTrades,
 } from "./saturnTradesService";
@@ -164,4 +165,29 @@ test("createSaturnTradesService uses SaturnX when reachable, caches, and falls b
   const fallbackRes = await fallbackService.getRecentTrades({ limit: 5 });
   assert.equal(fallbackRes.source, "onchain");
   assert.equal(fallbackRes.items[0].txHash, "0xCHAIN1");
+});
+
+test("getSaturnOnChainListedTokens queries pool balances and P2K transfers cleanly", async () => {
+  const queries: Array<{ sql: string; params: unknown[] | undefined }> = [];
+  const listed = await getSaturnOnChainListedTokens({
+    poolAddresses: ["S3dPoolA", "S3dPoolB"],
+    queryImpl: async (sql, params) => {
+      queries.push({ sql, params });
+      return {
+        rows: [
+          { token_symbol: " soul " },
+          { token_symbol: "SOUL" },
+          { token_symbol: "kcal" },
+          { token_symbol: "bad symbol!" },
+          { token_symbol: "RA" },
+        ] as never[],
+      };
+    },
+  });
+
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /FROM public\.nodes/);
+  assert.match(queries[0].sql, /FROM public\.transactions/);
+  assert.deepEqual(queries[0].params, [["S3dPoolA", "S3dPoolB"]]);
+  assert.deepEqual(listed, ["SOUL", "KCAL", "RA"]);
 });

@@ -224,4 +224,31 @@ test("getSaturnListedTokens caches results, coalesces requests, and uses stale f
     },
   });
   assert.deepEqual(await failingService.getSaturnListedTokens(), []);
+
+  // When SaturnX fails and an on-chain fallback is provided, normalize, deduplicate, and cache it.
+  let fallbackCalls = 0;
+  let clock = 10_000;
+  const fallbackListedService = createTokenPriceService({
+    fetchImpl: async () => {
+      throw new Error("tls blocked");
+    },
+    saturnListedTokensFallbackImpl: async () => {
+      fallbackCalls += 1;
+      return [" soul ", "kcal", "SOUL", "bad token!", "RA"];
+    },
+    now: () => clock,
+  });
+
+  assert.deepEqual(await fallbackListedService.getSaturnListedTokens(), [
+    "SOUL",
+    "KCAL",
+    "RA",
+  ]);
+  clock += 5 * 60_000;
+  assert.deepEqual(await fallbackListedService.getSaturnListedTokens(), [
+    "SOUL",
+    "KCAL",
+    "RA",
+  ]);
+  assert.equal(fallbackCalls, 1);
 });
