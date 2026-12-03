@@ -340,6 +340,66 @@ export async function getRecentSaturnOnChainTrades(options: {
   return filtered.slice(0, safeLimit);
 }
 
+const SATURN_LISTED_SYMBOL_PATTERN = /^[A-Z0-9._-]{1,24}$/;
+
+/**
+ * Derives confirmed Saturn DEX token symbols directly from indexed pool balances
+ * and recent on-chain P2K transfers through known Saturn pool vaults.
+ */
+export async function getSaturnOnChainListedTokens(options: {
+  poolAddresses?: string[];
+  queryImpl?: <TRow extends Record<string, unknown>>(
+    sql: string,
+    params?: unknown[],
+  ) => Promise<{ rows: TRow[] }>;
+} = {}): Promise<string[]> {
+  const pools =
+    options.poolAddresses && options.poolAddresses.length > 0
+      ? options.poolAddresses
+      : DEFAULT_SATURN_POOL_ADDRESSES;
+  const query =
+    options.queryImpl ??
+    (<TRow extends Record<string, unknown>>(sql: string, params?: unknown[]) =>
+      databasePool.query<TRow>(sql, params));
+
+  const result = await query<{ token_symbol: string }>(
+    `SELECT DISTINCT token_symbol
+     FROM (
+       SELECT token_symbol
+       FROM public.nodes
+       WHERE address = ANY($1::text[])
+         AND COALESCE(balance_normalized, 0::numeric) > 0::numeric
+       UNION
+       SELECT token_symbol
+       FROM public.transactions
+       WHERE event_kind = 'transfer'
+         AND timestamp >= NOW() - INTERVAL '90 days'
+         AND (
+           (to_address = ANY($1::text[]) AND from_address LIKE 'P2K%')
+           OR (from_address = ANY($1::text[]) AND to_address LIKE 'P2K%')
+         )
+     ) saturn_tokens
+     ORDER BY token_symbol ASC`,
+    [pools],
+  );
+
+  const seen = new Set<string>();
+  const symbols: string[] = [];
+  for (const row of result.rows) {
+    const symbol = normalizeSymbol(row.token_symbol);
+    if (
+      !symbol ||
+      !SATURN_LISTED_SYMBOL_PATTERN.test(symbol) ||
+      seen.has(symbol)
+    ) {
+      continue;
+    }
+    seen.add(symbol);
+    symbols.push(symbol);
+  }
+  return symbols;
+}
+
 type FetchLike = (
   input: string,
   init?: { signal?: AbortSignal; headers?: Record<string, string> },
