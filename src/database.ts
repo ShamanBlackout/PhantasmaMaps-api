@@ -71,4 +71,6 @@ export {
   refreshAllTokenAnalyticsForDate,
   getTokenDailyMetrics,
   getTokenTopMovers,
+  getTokenHealthAnalytics,
+  getTokenFlowAnalytics,
 } from "./db/analytics";

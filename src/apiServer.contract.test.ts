@@ -1060,3 +1060,110 @@ test("GET /tokens/:tokenSymbol/activity/:address returns rollup metrics includin
     netFlow: 600,
   });
 });
+
+test("GET /analytics/tokens/:tokenSymbol/health and /flows validate tokenSymbol and return contract", async () => {
+  const deps = createDeps();
+  let capturedHealthArgs: unknown[] = [];
+  let capturedFlowsArgs: unknown[] = [];
+
+  deps.getTokenHealthAnalyticsImpl = async (tokenSymbol, days) => {
+    capturedHealthArgs = [tokenSymbol, days];
+    return {
+      tokenSymbol,
+      days: days ?? 30,
+      trackedSupply: 1000,
+      currentSupply: 1000,
+      holderCount: 42,
+      concentration: {
+        nakamotoCoefficient: 3,
+        hhiIndex: 1420.5,
+        hhiTier: "low",
+        giniCoefficient: 0.65,
+        top10Share: 72.5,
+        top50Share: 95.1,
+        topWalletShare: 24.0,
+      },
+      issuance: {
+        totalMinted: 100,
+        totalBurned: 25,
+        netIssuance: 75,
+        daily: [],
+      },
+      holderBands: [],
+      dormancy: {
+        activeSupplyPct: 40,
+        dormant90dPlusPct: 50,
+        bands: [],
+      },
+      velocity: {
+        periodVolume: 300,
+        periodTurnoverPct: 30,
+        annualizedVelocity: 3.65,
+        avgDailyVelocityPct: 1,
+        daily: [],
+      },
+      computedAt: "2026-12-03T12:00:00.000Z",
+    };
+  };
+
+  deps.getTokenFlowAnalyticsImpl = async (tokenSymbol, days, options) => {
+    capturedFlowsArgs = [tokenSymbol, days, options?.limit];
+    return {
+      tokenSymbol,
+      days: days ?? 30,
+      trackedSupply: 1000,
+      whaleThresholdAmount: 0.5,
+      whaleThresholdPct: 0.05,
+      dex: {
+        poolAddresses: ["S3dCxj4CLFc5WsFwDMuzP85dygnRzsWo7NVaecHurU2VmMA"],
+        totalBuyVolume: 120,
+        totalSellVolume: 80,
+        netFlow: 40,
+        totalBuyCount: 6,
+        totalSellCount: 4,
+        uniqueSwappers: 5,
+        daily: [],
+      },
+      exchange: {
+        trackedEntityCount: 2,
+        totalInflowVolume: 50,
+        totalOutflowVolume: 90,
+        netFlow: -40,
+        totalInflowCount: 2,
+        totalOutflowCount: 3,
+        daily: [],
+      },
+      entities: [],
+      whaleTransfers: [],
+      computedAt: "2026-12-03T12:00:00.000Z",
+    };
+  };
+
+  const app = createApiApp(deps);
+
+  const healthRes = await request(app).get(
+    "/analytics/tokens/soul/health?days=7",
+  );
+  assert.equal(healthRes.status, 200);
+  assert.deepEqual(capturedHealthArgs, ["SOUL", 7]);
+  assert.equal(healthRes.body?.data?.concentration?.nakamotoCoefficient, 3);
+
+  const flowsRes = await request(app).get(
+    "/analytics/tokens/kcal/flows?days=90&limit=50",
+  );
+  assert.equal(flowsRes.status, 200);
+  assert.deepEqual(capturedFlowsArgs, ["KCAL", 90, 50]);
+  assert.equal(flowsRes.body?.data?.dex?.netFlow, 40);
+
+  const badHealthRes = await request(app).get(
+    "/analytics/tokens/BAD$SYM/health",
+  );
+  assert.equal(badHealthRes.status, 400);
+  assert.equal(badHealthRes.body?.error?.code, "TOKEN_SYMBOL_INVALID");
+
+  const badFlowsRes = await request(app).get(
+    "/analytics/tokens/BAD$SYM/flows",
+  );
+  assert.equal(badFlowsRes.status, 400);
+  assert.equal(badFlowsRes.body?.error?.code, "TOKEN_SYMBOL_INVALID");
+});

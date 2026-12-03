@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getTokenTopMovers, refreshTokenAnalyticsForDate } from "./analytics";
+import {
+  buildTrailingDateSeries,
+  classifyFlowCategory,
+  computeConcentrationMetrics,
+  computeHolderBands,
+  getTokenFlowAnalytics,
+  getTokenHealthAnalytics,
+  getTokenTopMovers,
+  refreshTokenAnalyticsForDate,
+} from "./analytics";
 import { databasePool } from "./connection";
 
 test("top mover query reconciles rolling transactions against node balances and excludes phantom gains", async () => {
@@ -136,4 +145,214 @@ test("refreshTokenAnalyticsForDate handles event_kind, missing metadata, and wal
   assert.match(metricsInsert, /gas_fee_volume/);
   assert.match(metricsInsert, /MAX\(holder_total\) > 1 AND MAX\(balance_total\) > 0/);
   assert.match(metricsInsert, /LEAST\(\s*1::numeric,\s*GREATEST\(\s*0::numeric/s);
+});
+
+test("computeConcentrationMetrics and computeHolderBands calculate Nakamoto, HHI, and 5 bands", () => {
+  const conc = computeConcentrationMetrics([400, 300, 200, 50, 40, 10]);
+  assert.equal(conc.trackedSupply, 1000);
+  assert.equal(conc.nakamotoCoefficient, 2); // 400 + 300 >= 500
+  // Shares: 40%, 30%, 20%, 5%, 4%, 1% -> HHI = 1600 + 900 + 400 + 25 + 16 + 1 = 2942
+  assert.equal(conc.hhiIndex, 2942);
+  assert.equal(conc.hhiTier, "high");
+  assert.equal(conc.topWalletShare, 40);
+
+  const cleanBands = computeHolderBands([60, 20, 5, 0.5, 0.02], 1000);
+  assert.deepEqual(
+    cleanBands.map((b) => [b.band, b.holderCount]),
+    [
+      ["shrimp", 1],
+      ["fish", 1],
+      ["dolphin", 1],
+      ["shark", 1],
+      ["whale", 1],
+    ],
+  );
+  assert.equal(buildTrailingDateSeries(3, new Date("2026-12-03T12:00:00Z")).length, 3);
+});
+
+test("classifyFlowCategory labels DEX buys/sells, exchange flows, and whale transfers", () => {
+  const poolSet = new Set(["S3dPoolA"]);
+  const exchangeSet = new Set(["P2KExchangeB"]);
+
+  assert.equal(
+    classifyFlowCategory({
+      fromAddress: "S3dPoolA",
+      toAddress: "P2KUser",
+      poolSet,
+      exchangeSet,
+    }),
+    "dex_buy",
+  );
+  assert.equal(
+    classifyFlowCategory({
+      fromAddress: "P2KUser",
+      toAddress: "S3dPoolA",
+      poolSet,
+      exchangeSet,
+    }),
+    "dex_sell",
+  );
+  assert.equal(
+    classifyFlowCategory({
+      fromAddress: "P2KUser",
+      toAddress: "P2KExchangeB",
+      poolSet,
+      exchangeSet,
+    }),
+    "exchange_inflow",
+  );
+  assert.equal(
+    classifyFlowCategory({
+      fromAddress: "P2KExchangeB",
+      toAddress: "P2KUser",
+      poolSet,
+      exchangeSet,
+    }),
+    "exchange_outflow",
+  );
+  assert.equal(
+    classifyFlowCategory({
+      fromAddress: "P2KUser1",
+      toAddress: "P2KUser2",
+      poolSet,
+      exchangeSet,
+    }),
+    "whale_transfer",
+  );
+});
+
+test("getTokenHealthAnalytics and getTokenFlowAnalytics aggregate mocked DB rows cleanly", async () => {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const health = await getTokenHealthAnalytics("SOUL", 7, async (sql) => {
+    if (sql.includes("FROM token_metadata")) {
+      assert.doesNotMatch(sql, /\bholder_count\b/);
+      return { rows: [{ current_supply_normalized: "1000" }] };
+    }
+    if (sql.includes("FROM nodes") && !sql.includes("holder_activity")) {
+      return {
+        rows: [
+          { balance_normalized: "600" },
+          { balance_normalized: "300" },
+          { balance_normalized: "100" },
+        ],
+      };
+    }
+    if (sql.includes("event_kind IN ('mint', 'burn')")) {
+      return {
+        rows: [
+          {
+            bucket_date: todayStr,
+            minted_amount: "50",
+            burned_amount: "10",
+            mint_count: 1,
+            burn_count: 1,
+          },
+        ],
+      };
+    }
+    if (sql.includes("holder_activity")) {
+      return {
+        rows: [
+          { band: "active_30d", holder_count: 2, total_balance: "700" },
+          { band: "dormant_180_365d", holder_count: 1, total_balance: "300" },
+        ],
+      };
+    }
+    return {
+      rows: [
+        {
+          bucket_date: todayStr,
+          transfer_volume: "200",
+          current_supply: "1000",
+          transaction_count: 5,
+        },
+      ],
+    };
+  });
+
+  assert.equal(health.tokenSymbol, "SOUL");
+  assert.equal(health.concentration.nakamotoCoefficient, 1);
+  assert.equal(health.issuance.netIssuance, 40);
+  assert.equal(health.issuance.daily.length, 7);
+  assert.equal(health.dormancy.activeSupplyPct, 70);
+  assert.equal(health.velocity.periodVolume, 200);
+
+  const flows = await getTokenFlowAnalytics("SOUL", 7, {
+    poolAddresses: ["S3dCxj4CLFc5WsFwDMuzP85dygnRzsWo7NVaecHurU2VmMA"],
+    queryImpl: async (sql) => {
+      if (sql.includes("AS tracked_supply")) {
+        return { rows: [{ tracked_supply: "1000" }] };
+      }
+      if (sql.includes("AS balance_normalized") && sql.includes("FROM nodes")) {
+        return {
+          rows: [
+            {
+              address: "P2KKuCoinWallet1111111111111111111",
+              label: "KuCoin Hot Wallet",
+              label_type: "exchange",
+              balance_normalized: "150",
+            },
+          ],
+        };
+      }
+      if (sql.includes("AS buy_volume")) {
+        return {
+          rows: [
+            {
+              bucket_date: todayStr,
+              buy_volume: "80",
+              sell_volume: "30",
+              buy_count: 3,
+              sell_count: 1,
+              unique_swappers: 2,
+            },
+          ],
+        };
+      }
+      if (sql.includes("AS unique_swappers") && !sql.includes("GROUP BY")) {
+        return { rows: [{ unique_swappers: 2 }] };
+      }
+      if (sql.includes("AS inflow_volume") && sql.includes("GROUP BY 1") && sql.includes("bucket_date")) {
+        return {
+          rows: [
+            {
+              bucket_date: todayStr,
+              inflow_volume: "20",
+              outflow_volume: "60",
+              inflow_count: 1,
+              outflow_count: 2,
+            },
+          ],
+        };
+      }
+      if (sql.includes("AS entity_address")) {
+        return { rows: [] };
+      }
+      if (sql.includes("FROM transactions t")) {
+        return {
+          rows: [
+            {
+              tx_hash: "0xabc",
+              event_index: 0,
+              timestamp: new Date().toISOString(),
+              from_address: "P2KKuCoinWallet1111111111111111111",
+              from_label: "KuCoin Hot Wallet",
+              from_label_type: "exchange",
+              to_address: "P2KBuyer111111111111111111111111111",
+              to_label: null,
+              to_label_type: null,
+              amount_normalized: "40",
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    },
+  });
+
+  assert.equal(flows.dex.totalBuyVolume, 80);
+  assert.equal(flows.dex.totalSellVolume, 30);
+  assert.equal(flows.dex.uniqueSwappers, 2);
+  assert.equal(flows.exchange.netFlow, -40);
+  assert.equal(flows.whaleTransfers[0]?.category, "exchange_outflow");
 });

@@ -217,6 +217,140 @@ export function registerAnalyticsRoutes(
   );
 
   app.get(
+    "/analytics/tokens/:tokenSymbol/health",
+    (request: Request, response: Response, next) => {
+      const tokenSymbol = String(request.params.tokenSymbol)
+        .trim()
+        .toUpperCase();
+      const days = clampInt(
+        readPositiveInt(
+          request.query.days ? String(request.query.days) : undefined,
+          30,
+        ),
+        1,
+        365,
+      );
+      const cacheKey = `analytics-health:${tokenSymbol}:${days}`;
+      deps.cacheMiddlewareImpl(cacheKey, 5 * 60 * 1000)(
+        request,
+        response,
+        next,
+      );
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
+        if (!isValidTokenSymbol(tokenSymbol)) {
+          throw new ApiError(
+            400,
+            "TOKEN_SYMBOL_INVALID",
+            "tokenSymbol path parameter is invalid",
+            { tokenSymbol },
+          );
+        }
+
+        const days = clampInt(
+          readPositiveInt(
+            request.query.days ? String(request.query.days) : undefined,
+            30,
+          ),
+          1,
+          365,
+        );
+        const health = await (deps.getTokenHealthAnalyticsImpl
+          ? deps.getTokenHealthAnalyticsImpl(tokenSymbol, days)
+          : Promise.reject(
+              new ApiError(
+                503,
+                "INTERNAL_ERROR",
+                "Token health analytics handler is unavailable",
+              ),
+            ));
+        sendSuccess(request, response, health);
+      } catch (error: unknown) {
+        handleRouteError(response, error);
+      }
+    },
+  );
+
+  app.get(
+    "/analytics/tokens/:tokenSymbol/flows",
+    (request: Request, response: Response, next) => {
+      const tokenSymbol = String(request.params.tokenSymbol)
+        .trim()
+        .toUpperCase();
+      const days = clampInt(
+        readPositiveInt(
+          request.query.days ? String(request.query.days) : undefined,
+          30,
+        ),
+        1,
+        365,
+      );
+      const limit = clampInt(
+        readPositiveInt(
+          request.query.limit ? String(request.query.limit) : undefined,
+          30,
+        ),
+        5,
+        100,
+      );
+      const cacheKey = `analytics-flows:${tokenSymbol}:${days}:${limit}`;
+      deps.cacheMiddlewareImpl(cacheKey, 3 * 60 * 1000)(
+        request,
+        response,
+        next,
+      );
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
+        if (!isValidTokenSymbol(tokenSymbol)) {
+          throw new ApiError(
+            400,
+            "TOKEN_SYMBOL_INVALID",
+            "tokenSymbol path parameter is invalid",
+            { tokenSymbol },
+          );
+        }
+
+        const days = clampInt(
+          readPositiveInt(
+            request.query.days ? String(request.query.days) : undefined,
+            30,
+          ),
+          1,
+          365,
+        );
+        const limit = clampInt(
+          readPositiveInt(
+            request.query.limit ? String(request.query.limit) : undefined,
+            30,
+          ),
+          5,
+          100,
+        );
+        const flows = await (deps.getTokenFlowAnalyticsImpl
+          ? deps.getTokenFlowAnalyticsImpl(tokenSymbol, days, { limit })
+          : Promise.reject(
+              new ApiError(
+                503,
+                "INTERNAL_ERROR",
+                "Token flow analytics handler is unavailable",
+              ),
+            ));
+        sendSuccess(request, response, flows);
+      } catch (error: unknown) {
+        handleRouteError(response, error);
+      }
+    },
+  );
+
+  app.get(
     "/analytics/tokens/:tokenSymbol/highlights",
     (request: Request, response: Response, next) => {
       const tokenSymbol = String(request.params.tokenSymbol)

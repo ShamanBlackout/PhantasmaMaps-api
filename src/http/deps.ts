@@ -21,6 +21,8 @@ import {
   refreshTokenAnalyticsForDate,
   getTokenDailyMetrics,
   getTokenTopMovers,
+  getTokenHealthAnalytics,
+  getTokenFlowAnalytics,
   getLabeledNodes,
   searchTokenHolders,
   getWalletSummaries,
@@ -97,6 +99,8 @@ export type ApiServerDeps = {
     windowDays: number,
     limit: number,
   ) => Promise<unknown[]>;
+  getTokenHealthAnalyticsImpl?: typeof getTokenHealthAnalytics;
+  getTokenFlowAnalyticsImpl?: typeof getTokenFlowAnalytics;
   getLabeledNodesImpl: (options: {
     tokenSymbol?: string;
     label?: string;
@@ -174,6 +178,8 @@ export const defaultDeps: ApiServerDeps = {
   refreshTokenAnalyticsForDateImpl: refreshTokenAnalyticsForDate,
   getTokenDailyMetricsImpl: getTokenDailyMetrics,
   getTokenTopMoversImpl: getTokenTopMovers,
+  getTokenHealthAnalyticsImpl: getTokenHealthAnalytics,
+  getTokenFlowAnalyticsImpl: getTokenFlowAnalytics,
   getLabeledNodesImpl: getLabeledNodes,
   getTokenPriceImpl: tokenPriceService.getQuote,
   getSaturnListedTokensImpl: tokenPriceService.getSaturnListedTokens,

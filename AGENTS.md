@@ -7,6 +7,9 @@
 - **Ping-Pong Dust Filter:** Preserve `isIgnoredDustPingPongTransfer` in `src/transferParser.ts` and do not re-introduce those transfers into queries or rollups.
 - **30-Day Activity & Timezones:** Use `wallet_daily_activity` first in `getAddressActivity`, falling back to explicit UTC `date_trunc('day', timestamp AT TIME ZONE 'UTC')` on `public.transactions`.
 - **Database Indexes:** Never drop or alter indexes required by `scripts/verifyIndexes.ts`. Run `npm run verify:indexes` after any migration changing tables/indexes.
+- **Schema Verification & Additive Migrations:** Never assume derived API fields exist as SQL columns (`token_metadata` has `current_supply_normalized`, NOT `holder_count`; holder balances live in `public.nodes`, NOT `public.balances`). Verify column names against `sql/migrations/` or `information_schema.columns` before writing SQL, and guard writes to newly migrated columns (e.g., `020_token_health_metrics.sql`) with an `information_schema.columns` check so runtime code stays safe before DDL is applied.
+- **UTC `TIMESTAMP` Bucketing:** `transactions.timestamp` is `TIMESTAMP WITHOUT TIME ZONE` storing UTC instants — bucket dates with `TO_CHAR(timestamp::date, 'YYYY-MM-DD')` rather than `(timestamp AT TIME ZONE 'UTC')::date` so midnight UTC events (such as monthly `SOUL` mints) never shift dates on non-UTC Postgres sessions.
+- **Saturn On-Chain Fallback:** Because `apiops.saturnx.cc` may fail TLS locally, any Saturn integration (`saturnTradesService`, `tokenPriceService.getSaturnListedTokens`) must fall back to indexed PostgreSQL `SATURN_POOL_ADDRESSES` + `P2K%` transfers.
 
 ## Testing, Concurrency & Safety Guardrails
 - **Cache Unit Tests:** Always pass `{ persist: false }` to `cacheMiddleware` in unit/contract tests (`src/responseCache.ts`) so tests do not open live `pg.Pool` (`min: 2`) sockets or hang.
@@ -17,3 +20,4 @@
 - **Verification & Environment:**
   - Verify backend changes with `npm run check`, `npm test`, and `npm run build` (esbuild bundles `startApiServer.ts` and `backfill.ts`).
   - Use `Select-String` in PowerShell (not `rg`) and pass single-quoted here-strings when running inline node/tsx snippets. Note that `apiops.saturnx.cc` may fail TLS locally due to ISP filtering; unit/contract tests must mock `fetch`.
+  - Wrap inline `node ./node_modules/tsx/dist/cli.mjs -e` scripts in `(async () => { ... })()` (top-level `await` fails in CJS mode) and never kill or restart the user's externally running API server process without asking.
