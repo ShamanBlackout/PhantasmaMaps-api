@@ -1,12 +1,34 @@
 import { type QueryResultRow } from "pg";
 import {
   type TokenDailyMetricsRecord,
+  type TokenDexFlowDayRecord,
+  type TokenDormancyBandKey,
+  type TokenDormancyBandRecord,
+  type TokenExchangeFlowDayRecord,
+  type TokenFlowAnalyticsRecord,
+  type TokenFlowEntityRecord,
+  type TokenHealthAnalyticsRecord,
+  type TokenHolderBandKey,
+  type TokenHolderBandRecord,
+  type TokenIssuanceDayRecord,
   type TokenTopMoverRecord,
+  type TokenVelocityDayRecord,
+  type TokenWhaleTransferCategory,
+  type TokenWhaleTransferRecord,
 } from "../phantasma.types";
+import { parseSaturnPoolAddresses } from "../saturnTradesService";
 import { databasePool, withDatabaseTransaction } from "./connection";
 import { getAvailableTokens } from "./graphQueries";
 
 const WALLET_ADDRESS_REGEX = "^[PS][a-zA-Z0-9]{20,}$";
+const NULL_BURN_ADDRESS = "S1111111111111111111111111111111111";
+const WHALE_THRESHOLD_PCT = 0.05;
+const FALLBACK_WHALE_FEED_MIN_ROWS = 10;
+
+type SqlQueryFn = (
+  text: string,
+  params?: unknown[],
+) => Promise<{ rows: QueryResultRow[]; rowCount?: number | null }>;
 
 function normalizeBucketDate(bucketDate: Date): string {
   const year = bucketDate.getUTCFullYear();
@@ -604,6 +626,89 @@ export async function refreshTokenAnalyticsForDate(
              updated_at = NOW()`,
       [tokenSymbol, normalizedBucketDate],
     );
+
+    const migration020Check = await client.query<{ col_count: string }>(
+      `SELECT COUNT(*)::text AS col_count
+       FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'token_daily_metrics'
+         AND column_name IN (
+           'minted_amount',
+           'burned_amount',
+           'net_issuance',
+           'nakamoto_coefficient',
+           'hhi_index'
+         )`,
+    );
+    if (Number(migration020Check.rows[0]?.col_count ?? 0) === 5) {
+      await client.query(
+        `WITH day_issuance AS (
+           SELECT
+             COALESCE(SUM(CASE WHEN COALESCE(event_kind, 'transfer') = 'mint' THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS minted_amount,
+             COALESCE(SUM(CASE WHEN COALESCE(event_kind, 'transfer') = 'burn' THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS burned_amount
+           FROM transactions
+           WHERE token_symbol = $1
+             AND timestamp >= ($2::date)::timestamp
+             AND timestamp < (($2::date + INTERVAL '1 day'))::timestamp
+             AND COALESCE(event_kind, 'transfer') IN ('mint', 'burn')
+         ),
+         ranked_balances AS (
+           SELECT
+             balance_normalized,
+             SUM(balance_normalized) OVER (ORDER BY balance_normalized DESC, address ASC) AS cum_balance,
+             SUM(balance_normalized) OVER () AS total_balance
+           FROM wallet_daily_balances
+           WHERE token_symbol = $1
+             AND bucket_date = $2::date
+             AND balance_normalized > 0::numeric
+         ),
+         concentration AS (
+           SELECT
+             COALESCE(
+               (
+                 SELECT MIN(rn)::integer
+                 FROM (
+                   SELECT
+                     ROW_NUMBER() OVER (ORDER BY balance_normalized DESC) AS rn,
+                     cum_balance,
+                     total_balance
+                   FROM ranked_balances
+                 ) s
+                 WHERE total_balance > 0::numeric
+                   AND cum_balance >= (total_balance * 0.5::numeric)
+               ),
+               0
+             ) AS nakamoto_coefficient,
+             COALESCE(
+               (
+                 SELECT ROUND(
+                   SUM(
+                     CASE
+                       WHEN total_balance > 0::numeric
+                         THEN POWER((balance_normalized / total_balance) * 100::numeric, 2)
+                       ELSE 0::numeric
+                     END
+                   ),
+                   1
+                 )
+                 FROM ranked_balances
+               ),
+               0::numeric
+             ) AS hhi_index
+         )
+         UPDATE token_daily_metrics tdm
+         SET minted_amount = d.minted_amount,
+             burned_amount = d.burned_amount,
+             net_issuance = d.minted_amount - d.burned_amount,
+             nakamoto_coefficient = c.nakamoto_coefficient,
+             hhi_index = c.hhi_index,
+             updated_at = NOW()
+         FROM day_issuance d, concentration c
+         WHERE tdm.token_symbol = $1
+           AND tdm.bucket_date = $2::date`,
+        [tokenSymbol, normalizedBucketDate],
+      );
+    }
   });
 }
 
@@ -787,4 +892,994 @@ export async function getTokenTopMovers(
   );
 
   return result.rows.map(mapTokenTopMoverRow);
+}
+
+const HOLDER_BAND_DEFS: Array<{
+  band: TokenHolderBandKey;
+  label: string;
+  rangeLabel: string;
+  minPct: number;
+  maxPct: number | null;
+}> = [
+  { band: "shrimp", label: "Shrimp", rangeLabel: "< 0.01%", minPct: 0, maxPct: 0.01 },
+  { band: "fish", label: "Fish", rangeLabel: "0.01% – 0.1%", minPct: 0.01, maxPct: 0.1 },
+  { band: "dolphin", label: "Dolphin", rangeLabel: "0.1% – 1%", minPct: 0.1, maxPct: 1 },
+  { band: "shark", label: "Shark", rangeLabel: "1% – 5%", minPct: 1, maxPct: 5 },
+  { band: "whale", label: "Whale", rangeLabel: "≥ 5%", minPct: 5, maxPct: null },
+];
+
+const DORMANCY_BAND_DEFS: Array<{
+  band: TokenDormancyBandKey;
+  label: string;
+}> = [
+  { band: "active_30d", label: "Active (<30d)" },
+  { band: "dormant_30_90d", label: "30–90d" },
+  { band: "dormant_90_180d", label: "90–180d" },
+  { band: "dormant_180_365d", label: "180–365d" },
+  { band: "dormant_365d_plus", label: "365d+ / No Tx" },
+];
+
+export function buildTrailingDateSeries(
+  days: number,
+  referenceDate = new Date(),
+): string[] {
+  const safeDays = Math.max(1, Math.min(365, Math.floor(days || 30)));
+  const endUtc = Date.UTC(
+    referenceDate.getUTCFullYear(),
+    referenceDate.getUTCMonth(),
+    referenceDate.getUTCDate(),
+  );
+  const dates: string[] = [];
+  for (let offset = safeDays - 1; offset >= 0; offset -= 1) {
+    dates.push(normalizeBucketDate(new Date(endUtc - offset * 86_400_000)));
+  }
+  return dates;
+}
+
+export function computeConcentrationMetrics(balances: number[]): {
+  trackedSupply: number;
+  nakamotoCoefficient: number;
+  hhiIndex: number;
+  hhiTier: "low" | "moderate" | "high";
+  giniCoefficient: number;
+  top10Share: number;
+  top50Share: number;
+  topWalletShare: number;
+} {
+  const cleanBalances = (Array.isArray(balances) ? balances : [])
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value) && value > 0)
+    .sort((a, b) => b - a);
+
+  const trackedSupply = cleanBalances.reduce((acc, value) => acc + value, 0);
+  if (cleanBalances.length === 0 || trackedSupply <= 0) {
+    return {
+      trackedSupply: 0,
+      nakamotoCoefficient: 0,
+      hhiIndex: 0,
+      hhiTier: "low",
+      giniCoefficient: 0,
+      top10Share: 0,
+      top50Share: 0,
+      topWalletShare: 0,
+    };
+  }
+
+  let cumulative = 0;
+  let nakamotoCoefficient = 0;
+  const target50 = trackedSupply * 0.5;
+  for (let i = 0; i < cleanBalances.length; i += 1) {
+    cumulative += cleanBalances[i];
+    if (cumulative >= target50) {
+      nakamotoCoefficient = i + 1;
+      break;
+    }
+  }
+
+  let hhiRaw = 0;
+  for (const balance of cleanBalances) {
+    const sharePct = (balance / trackedSupply) * 100;
+    hhiRaw += sharePct * sharePct;
+  }
+  const hhiIndex = Math.round(hhiRaw * 10) / 10;
+  const hhiTier: "low" | "moderate" | "high" =
+    hhiIndex < 1500 ? "low" : hhiIndex < 2500 ? "moderate" : "high";
+
+  const ascending = [...cleanBalances].reverse();
+  const n = ascending.length;
+  let giniCoefficient = 0;
+  if (n > 1) {
+    let weightedSum = 0;
+    for (let i = 0; i < n; i += 1) {
+      weightedSum += (i + 1) * ascending[i];
+    }
+    const rawGini = (2 * weightedSum) / (n * trackedSupply) - (n + 1) / n;
+    giniCoefficient = Math.min(1, Math.max(0, Math.round(rawGini * 10000) / 10000));
+  }
+
+  const topWalletShare = Math.min(
+    100,
+    Math.round(((cleanBalances[0] / trackedSupply) * 100) * 100) / 100,
+  );
+  const top10Share = Math.min(
+    100,
+    Math.round(
+      ((cleanBalances.slice(0, 10).reduce((s, v) => s + v, 0) / trackedSupply) *
+        100) *
+        100,
+    ) / 100,
+  );
+  const top50Share = Math.min(
+    100,
+    Math.round(
+      ((cleanBalances.slice(0, 50).reduce((s, v) => s + v, 0) / trackedSupply) *
+        100) *
+        100,
+    ) / 100,
+  );
+
+  return {
+    trackedSupply,
+    nakamotoCoefficient,
+    hhiIndex,
+    hhiTier,
+    giniCoefficient,
+    top10Share,
+    top50Share,
+    topWalletShare,
+  };
+}
+
+export function computeHolderBands(
+  balances: number[],
+  supplyBase?: number,
+): TokenHolderBandRecord[] {
+  const cleanBalances = (Array.isArray(balances) ? balances : [])
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const trackedSupply = cleanBalances.reduce((acc, value) => acc + value, 0);
+  const denominator =
+    Number.isFinite(Number(supplyBase)) && Number(supplyBase) > 0
+      ? Number(supplyBase)
+      : trackedSupply;
+
+  const accumulators = HOLDER_BAND_DEFS.map((def) => ({
+    band: def.band,
+    label: def.label,
+    rangeLabel: def.rangeLabel,
+    holderCount: 0,
+    totalBalance: 0,
+    supplySharePct: 0,
+  }));
+
+  if (denominator <= 0) {
+    return accumulators;
+  }
+
+  for (const balance of cleanBalances) {
+    const pct = (balance / denominator) * 100;
+    const bandIndex = HOLDER_BAND_DEFS.findIndex(
+      (def) => pct >= def.minPct && (def.maxPct === null || pct < def.maxPct),
+    );
+    const target = accumulators[bandIndex >= 0 ? bandIndex : 0];
+    target.holderCount += 1;
+    target.totalBalance += balance;
+  }
+
+  const shareDenominator = trackedSupply > 0 ? trackedSupply : denominator;
+  for (const entry of accumulators) {
+    entry.supplySharePct =
+      shareDenominator > 0
+        ? Math.min(
+            100,
+            Math.round(((entry.totalBalance / shareDenominator) * 100) * 100) /
+              100,
+          )
+        : 0;
+  }
+
+  return accumulators;
+}
+
+export function classifyFlowCategory({
+  fromAddress,
+  toAddress,
+  poolSet,
+  exchangeSet,
+}: {
+  fromAddress: string;
+  toAddress: string;
+  poolSet: Set<string>;
+  exchangeSet: Set<string>;
+}): TokenWhaleTransferCategory {
+  const fromIsPool = poolSet.has(fromAddress);
+  const toIsPool = poolSet.has(toAddress);
+  if (fromIsPool && !toIsPool) return "dex_buy";
+  if (toIsPool && !fromIsPool) return "dex_sell";
+
+  const fromIsEx = exchangeSet.has(fromAddress);
+  const toIsEx = exchangeSet.has(toAddress);
+  if (toIsEx && !fromIsEx) return "exchange_inflow";
+  if (fromIsEx && !toIsEx) return "exchange_outflow";
+
+  return "whale_transfer";
+}
+
+export async function getTokenHealthAnalytics(
+  tokenSymbol: string,
+  days = 30,
+  queryImpl: SqlQueryFn = databasePool.query.bind(databasePool),
+): Promise<TokenHealthAnalyticsRecord> {
+  const safeDays = Math.max(1, Math.min(365, Math.floor(days || 30)));
+  const dateSeries = buildTrailingDateSeries(safeDays);
+
+  const [metaResult, holdersResult, issuanceResult, dormancyResult, metricsResult] =
+    await Promise.all([
+      queryImpl(
+        `SELECT
+           current_supply_normalized
+         FROM token_metadata
+         WHERE token_symbol = $1
+         LIMIT 1`,
+        [tokenSymbol],
+      ),
+      queryImpl(
+        `SELECT
+           COALESCE(balance_normalized, 0::numeric) AS balance_normalized
+         FROM nodes
+         WHERE token_symbol = $1
+           AND address <> '${NULL_BURN_ADDRESS}'
+           AND address ~ '${WALLET_ADDRESS_REGEX}'
+           AND COALESCE(balance_normalized, 0::numeric) > 0::numeric`,
+        [tokenSymbol],
+      ),
+      queryImpl(
+        `SELECT
+           TO_CHAR(timestamp::date, 'YYYY-MM-DD') AS bucket_date,
+           COALESCE(SUM(CASE WHEN event_kind = 'mint' THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS minted_amount,
+           COALESCE(SUM(CASE WHEN event_kind = 'burn' THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS burned_amount,
+           COUNT(*) FILTER (WHERE event_kind = 'mint')::integer AS mint_count,
+           COUNT(*) FILTER (WHERE event_kind = 'burn')::integer AS burn_count
+         FROM transactions
+         WHERE token_symbol = $1
+           AND event_kind IN ('mint', 'burn')
+           AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [tokenSymbol, safeDays],
+      ),
+      queryImpl(
+        `WITH holder_activity AS (
+           SELECT
+             n.address,
+             COALESCE(n.balance_normalized, 0::numeric) AS balance_normalized,
+             (
+               SELECT MAX(w.last_tx_at)
+               FROM wallet_daily_activity w
+               WHERE w.token_symbol = $1
+                 AND w.address = n.address
+             ) AS last_tx_at
+           FROM nodes n
+           WHERE n.token_symbol = $1
+             AND n.address <> '${NULL_BURN_ADDRESS}'
+             AND n.address ~ '${WALLET_ADDRESS_REGEX}'
+             AND COALESCE(n.balance_normalized, 0::numeric) > 0::numeric
+         )
+         SELECT
+           CASE
+             WHEN last_tx_at >= (NOW() AT TIME ZONE 'UTC' - INTERVAL '30 days') THEN 'active_30d'
+             WHEN last_tx_at >= (NOW() AT TIME ZONE 'UTC' - INTERVAL '90 days') THEN 'dormant_30_90d'
+             WHEN last_tx_at >= (NOW() AT TIME ZONE 'UTC' - INTERVAL '180 days') THEN 'dormant_90_180d'
+             WHEN last_tx_at >= (NOW() AT TIME ZONE 'UTC' - INTERVAL '365 days') THEN 'dormant_180_365d'
+             ELSE 'dormant_365d_plus'
+           END AS band,
+           COUNT(*)::integer AS holder_count,
+           COALESCE(SUM(balance_normalized), 0::numeric) AS total_balance
+         FROM holder_activity
+         GROUP BY 1`,
+        [tokenSymbol],
+      ),
+      queryImpl(
+        `SELECT
+           bucket_date::text AS bucket_date,
+           COALESCE(transfer_volume, 0::numeric) AS transfer_volume,
+           COALESCE(current_supply, 0::numeric) AS current_supply,
+           COALESCE(transaction_count, 0)::integer AS transaction_count
+         FROM token_daily_metrics
+         WHERE token_symbol = $1
+           AND bucket_date >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')::date
+         ORDER BY bucket_date ASC`,
+        [tokenSymbol, safeDays],
+      ),
+    ]);
+
+  const metaRow = metaResult.rows[0];
+  const balances = holdersResult.rows.map((row) =>
+    Number(row.balance_normalized ?? 0),
+  );
+  const concentration = computeConcentrationMetrics(balances);
+  const metadataSupply = Number(metaRow?.current_supply_normalized ?? 0);
+  const currentSupply =
+    Number.isFinite(metadataSupply) && metadataSupply > 0
+      ? metadataSupply
+      : concentration.trackedSupply;
+  const supplyDenominator =
+    currentSupply > 0 ? currentSupply : concentration.trackedSupply;
+  const holderCount = balances.length;
+
+  const holderBands = computeHolderBands(balances, supplyDenominator);
+
+  const issuanceByDate = new Map<string, TokenIssuanceDayRecord>();
+  for (const row of issuanceResult.rows) {
+    const bucketDate = String(row.bucket_date || "").slice(0, 10);
+    const mintedAmount = Math.max(0, Number(row.minted_amount ?? 0));
+    const burnedAmount = Math.max(0, Number(row.burned_amount ?? 0));
+    issuanceByDate.set(bucketDate, {
+      bucketDate,
+      mintedAmount,
+      burnedAmount,
+      netIssuance: mintedAmount - burnedAmount,
+      mintCount: Math.max(0, Number(row.mint_count ?? 0)),
+      burnCount: Math.max(0, Number(row.burn_count ?? 0)),
+    });
+  }
+
+  let totalMinted = 0;
+  let totalBurned = 0;
+  const dailyIssuance: TokenIssuanceDayRecord[] = dateSeries.map((bucketDate) => {
+    const existing = issuanceByDate.get(bucketDate);
+    if (existing) {
+      totalMinted += existing.mintedAmount;
+      totalBurned += existing.burnedAmount;
+      return existing;
+    }
+    return {
+      bucketDate,
+      mintedAmount: 0,
+      burnedAmount: 0,
+      netIssuance: 0,
+      mintCount: 0,
+      burnCount: 0,
+    };
+  });
+
+  const dormancyByBand = new Map<
+    TokenDormancyBandKey,
+    { holderCount: number; totalBalance: number }
+  >();
+  let totalDormancyBalance = 0;
+  for (const row of dormancyResult.rows) {
+    const band = String(row.band || "dormant_365d_plus") as TokenDormancyBandKey;
+    const balance = Math.max(0, Number(row.total_balance ?? 0));
+    const count = Math.max(0, Number(row.holder_count ?? 0));
+    totalDormancyBalance += balance;
+    dormancyByBand.set(band, { holderCount: count, totalBalance: balance });
+  }
+  const dormancyDenominator =
+    totalDormancyBalance > 0 ? totalDormancyBalance : supplyDenominator;
+
+  const dormancyBands: TokenDormancyBandRecord[] = DORMANCY_BAND_DEFS.map(
+    (def) => {
+      const entry = dormancyByBand.get(def.band);
+      const totalBalance = entry?.totalBalance ?? 0;
+      const supplySharePct =
+        dormancyDenominator > 0
+          ? Math.min(
+              100,
+              Math.round(((totalBalance / dormancyDenominator) * 100) * 100) /
+                100,
+            )
+          : 0;
+      return {
+        band: def.band,
+        label: def.label,
+        holderCount: entry?.holderCount ?? 0,
+        totalBalance,
+        supplySharePct,
+      };
+    },
+  );
+  const activeSupplyPct = dormancyBands[0]?.supplySharePct ?? 0;
+  const dormant90dPlusPct =
+    Math.round(
+      dormancyBands
+        .slice(2)
+        .reduce((acc, band) => acc + band.supplySharePct, 0) * 100,
+    ) / 100;
+
+  const metricsByDate = new Map<
+    string,
+    { transferVolume: number; supply: number; transactionCount: number }
+  >();
+  for (const row of metricsResult.rows) {
+    const bucketDate = String(row.bucket_date || "").slice(0, 10);
+    metricsByDate.set(bucketDate, {
+      transferVolume: Math.max(0, Number(row.transfer_volume ?? 0)),
+      supply: Math.max(0, Number(row.current_supply ?? 0)),
+      transactionCount: Math.max(0, Number(row.transaction_count ?? 0)),
+    });
+  }
+
+  let periodVolume = 0;
+  let velocityPctSum = 0;
+  const dailyVelocity: TokenVelocityDayRecord[] = dateSeries.map((bucketDate) => {
+    const row = metricsByDate.get(bucketDate);
+    const transferVolume = row?.transferVolume ?? 0;
+    const supply =
+      row && row.supply > 0 ? row.supply : supplyDenominator;
+    const velocityPct =
+      supply > 0
+        ? Math.round(((transferVolume / supply) * 100) * 1000) / 1000
+        : 0;
+    periodVolume += transferVolume;
+    velocityPctSum += velocityPct;
+    return {
+      bucketDate,
+      transferVolume,
+      supply,
+      velocityPct,
+      transactionCount: row?.transactionCount ?? 0,
+    };
+  });
+
+  const periodTurnoverPct =
+    supplyDenominator > 0
+      ? Math.round(((periodVolume / supplyDenominator) * 100) * 100) / 100
+      : 0;
+  const annualizedVelocity =
+    supplyDenominator > 0
+      ? Math.round(
+          ((periodVolume / supplyDenominator) * (365 / safeDays)) * 1000,
+        ) / 1000
+      : 0;
+  const avgDailyVelocityPct =
+    Math.round((velocityPctSum / safeDays) * 1000) / 1000;
+
+  return {
+    tokenSymbol,
+    days: safeDays,
+    trackedSupply: concentration.trackedSupply,
+    currentSupply,
+    holderCount,
+    concentration: {
+      nakamotoCoefficient: concentration.nakamotoCoefficient,
+      hhiIndex: concentration.hhiIndex,
+      hhiTier: concentration.hhiTier,
+      giniCoefficient: concentration.giniCoefficient,
+      top10Share: concentration.top10Share,
+      top50Share: concentration.top50Share,
+      topWalletShare: concentration.topWalletShare,
+    },
+    issuance: {
+      totalMinted,
+      totalBurned,
+      netIssuance: totalMinted - totalBurned,
+      daily: dailyIssuance,
+    },
+    holderBands,
+    dormancy: {
+      activeSupplyPct,
+      dormant90dPlusPct: Math.min(100, dormant90dPlusPct),
+      bands: dormancyBands,
+    },
+    velocity: {
+      periodVolume,
+      periodTurnoverPct,
+      annualizedVelocity,
+      avgDailyVelocityPct,
+      daily: dailyVelocity,
+    },
+    computedAt: new Date().toISOString(),
+  };
+}
+
+export async function getTokenFlowAnalytics(
+  tokenSymbol: string,
+  days = 30,
+  options: {
+    poolAddresses?: string[];
+    limit?: number;
+    queryImpl?: SqlQueryFn;
+  } = {},
+): Promise<TokenFlowAnalyticsRecord> {
+  const safeDays = Math.max(1, Math.min(365, Math.floor(days || 30)));
+  const safeLimit = Math.max(5, Math.min(100, Math.floor(options.limit || 30)));
+  const queryImpl =
+    options.queryImpl ?? databasePool.query.bind(databasePool);
+  const poolAddresses =
+    options.poolAddresses && options.poolAddresses.length > 0
+      ? options.poolAddresses
+      : parseSaturnPoolAddresses(process.env.SATURN_POOL_ADDRESSES);
+  const poolSet = new Set(poolAddresses);
+  const dateSeries = buildTrailingDateSeries(safeDays);
+
+  const [supplyResult, entitiesResult] = await Promise.all([
+    queryImpl(
+      `SELECT
+         COALESCE(
+           (SELECT NULLIF(current_supply_normalized::numeric, 0::numeric)
+            FROM token_metadata
+            WHERE token_symbol = $1
+            LIMIT 1),
+           (SELECT COALESCE(SUM(balance_normalized), 0::numeric)
+            FROM nodes
+            WHERE token_symbol = $1
+              AND address <> '${NULL_BURN_ADDRESS}'
+              AND COALESCE(balance_normalized, 0::numeric) > 0::numeric),
+           0::numeric
+         ) AS tracked_supply`,
+      [tokenSymbol],
+    ),
+    queryImpl(
+      `SELECT
+         address,
+         label,
+         label_type,
+         COALESCE(balance_normalized, 0::numeric) AS balance_normalized
+       FROM nodes
+       WHERE token_symbol = $1
+         AND address <> '${NULL_BURN_ADDRESS}'
+         AND (
+           address = ANY($2::text[])
+           OR LOWER(COALESCE(label_type, '')) IN ('exchange', 'treasury', 'hub', 'known_registry')
+           OR COALESCE(label, '') ~* '(kucoin|gate\\.?io|mexc|binance|coinex|bitget|okx|htx|huobi|exchange|treasury)'
+         )`,
+      [tokenSymbol, poolAddresses],
+    ),
+  ]);
+
+  const trackedSupply = Math.max(
+    0,
+    Number(supplyResult.rows[0]?.tracked_supply ?? 0),
+  );
+  const whaleThresholdAmount =
+    trackedSupply > 0 ? trackedSupply * (WHALE_THRESHOLD_PCT / 100) : 0;
+
+  const entityMetaMap = new Map<
+    string,
+    {
+      address: string;
+      label: string;
+      labelType: string | null;
+      category: "dex_pool" | "exchange";
+      currentBalance: number;
+    }
+  >();
+
+  for (const poolAddr of poolAddresses) {
+    entityMetaMap.set(poolAddr, {
+      address: poolAddr,
+      label: `Saturn Pool ${poolAddr.slice(0, 6)}...${poolAddr.slice(-4)}`,
+      labelType: "dex_pool",
+      category: "dex_pool",
+      currentBalance: 0,
+    });
+  }
+
+  const exchangeAddresses: string[] = [];
+  for (const row of entitiesResult.rows) {
+    const address = String(row.address || "").trim();
+    if (!address) continue;
+    const isPool = poolSet.has(address);
+    const label = row.label
+      ? String(row.label)
+      : isPool
+        ? `Saturn Pool ${address.slice(0, 6)}...${address.slice(-4)}`
+        : `${address.slice(0, 6)}...${address.slice(-4)}`;
+    const labelType = row.label_type ? String(row.label_type) : null;
+    const currentBalance = Math.max(0, Number(row.balance_normalized ?? 0));
+
+    if (isPool) {
+      entityMetaMap.set(address, {
+        address,
+        label,
+        labelType: labelType ?? "dex_pool",
+        category: "dex_pool",
+        currentBalance,
+      });
+    } else {
+      exchangeAddresses.push(address);
+      entityMetaMap.set(address, {
+        address,
+        label,
+        labelType,
+        category: "exchange",
+        currentBalance,
+      });
+    }
+  }
+  const exchangeSet = new Set(exchangeAddresses);
+
+  const dexDailyPromise =
+    poolAddresses.length > 0
+      ? queryImpl(
+          `SELECT
+             TO_CHAR(timestamp::date, 'YYYY-MM-DD') AS bucket_date,
+             COALESCE(SUM(CASE WHEN from_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS buy_volume,
+             COALESCE(SUM(CASE WHEN to_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS sell_volume,
+             COUNT(*) FILTER (WHERE from_address = ANY($3::text[]))::integer AS buy_count,
+             COUNT(*) FILTER (WHERE to_address = ANY($3::text[]))::integer AS sell_count,
+             COUNT(DISTINCT CASE
+               WHEN from_address = ANY($3::text[]) THEN to_address
+               ELSE from_address
+             END)::integer AS unique_swappers
+           FROM transactions
+           WHERE token_symbol = $1
+             AND COALESCE(event_kind, 'transfer') = 'transfer'
+             AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+             AND (
+               (from_address = ANY($3::text[]) AND to_address LIKE 'P2K%')
+               OR (to_address = ANY($3::text[]) AND from_address LIKE 'P2K%')
+             )
+           GROUP BY 1
+           ORDER BY 1 ASC`,
+          [tokenSymbol, safeDays, poolAddresses],
+        )
+      : Promise.resolve({ rows: [] });
+
+  const dexOverallPromise =
+    poolAddresses.length > 0
+      ? queryImpl(
+          `SELECT
+             COUNT(DISTINCT CASE
+               WHEN from_address = ANY($3::text[]) THEN to_address
+               ELSE from_address
+             END)::integer AS unique_swappers
+           FROM transactions
+           WHERE token_symbol = $1
+             AND COALESCE(event_kind, 'transfer') = 'transfer'
+             AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+             AND (
+               (from_address = ANY($3::text[]) AND to_address LIKE 'P2K%')
+               OR (to_address = ANY($3::text[]) AND from_address LIKE 'P2K%')
+             )`,
+          [tokenSymbol, safeDays, poolAddresses],
+        )
+      : Promise.resolve({ rows: [] });
+
+  const dexEntitiesPromise =
+    poolAddresses.length > 0
+      ? queryImpl(
+          `SELECT
+             CASE WHEN from_address = ANY($3::text[]) THEN from_address ELSE to_address END AS entity_address,
+             COALESCE(SUM(CASE WHEN to_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS inflow_volume,
+             COALESCE(SUM(CASE WHEN from_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS outflow_volume,
+             COUNT(*)::integer AS tx_count
+           FROM transactions
+           WHERE token_symbol = $1
+             AND COALESCE(event_kind, 'transfer') = 'transfer'
+             AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+             AND (
+               (from_address = ANY($3::text[]) AND to_address LIKE 'P2K%')
+               OR (to_address = ANY($3::text[]) AND from_address LIKE 'P2K%')
+             )
+           GROUP BY 1`,
+          [tokenSymbol, safeDays, poolAddresses],
+        )
+      : Promise.resolve({ rows: [] });
+
+  const exchangeDailyPromise =
+    exchangeAddresses.length > 0
+      ? queryImpl(
+          `SELECT
+             TO_CHAR(timestamp::date, 'YYYY-MM-DD') AS bucket_date,
+             COALESCE(SUM(CASE WHEN to_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS inflow_volume,
+             COALESCE(SUM(CASE WHEN from_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS outflow_volume,
+             COUNT(*) FILTER (WHERE to_address = ANY($3::text[]))::integer AS inflow_count,
+             COUNT(*) FILTER (WHERE from_address = ANY($3::text[]))::integer AS outflow_count
+           FROM transactions
+           WHERE token_symbol = $1
+             AND COALESCE(event_kind, 'transfer') = 'transfer'
+             AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+             AND (
+               (to_address = ANY($3::text[]) AND NOT (from_address = ANY($3::text[])))
+               OR (from_address = ANY($3::text[]) AND NOT (to_address = ANY($3::text[])))
+             )
+           GROUP BY 1
+           ORDER BY 1 ASC`,
+          [tokenSymbol, safeDays, exchangeAddresses],
+        )
+      : Promise.resolve({ rows: [] });
+
+  const exchangeEntitiesPromise =
+    exchangeAddresses.length > 0
+      ? queryImpl(
+          `SELECT
+             CASE WHEN to_address = ANY($3::text[]) THEN to_address ELSE from_address END AS entity_address,
+             COALESCE(SUM(CASE WHEN to_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS inflow_volume,
+             COALESCE(SUM(CASE WHEN from_address = ANY($3::text[]) THEN amount_normalized ELSE 0::numeric END), 0::numeric) AS outflow_volume,
+             COUNT(*)::integer AS tx_count
+           FROM transactions
+           WHERE token_symbol = $1
+             AND COALESCE(event_kind, 'transfer') = 'transfer'
+             AND timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+             AND (
+               (to_address = ANY($3::text[]) AND NOT (from_address = ANY($3::text[])))
+               OR (from_address = ANY($3::text[]) AND NOT (to_address = ANY($3::text[])))
+             )
+           GROUP BY 1`,
+          [tokenSymbol, safeDays, exchangeAddresses],
+        )
+      : Promise.resolve({ rows: [] });
+
+  const whaleFeedPromise = queryImpl(
+    `SELECT
+       t.tx_hash,
+       t.event_index,
+       t.timestamp,
+       t.from_address,
+       fn.label AS from_label,
+       fn.label_type AS from_label_type,
+       t.to_address,
+       tn.label AS to_label,
+       tn.label_type AS to_label_type,
+       COALESCE(t.amount_normalized, 0::numeric) AS amount_normalized
+     FROM transactions t
+     LEFT JOIN nodes fn
+       ON fn.token_symbol = t.token_symbol
+      AND fn.address = t.from_address
+     LEFT JOIN nodes tn
+       ON tn.token_symbol = t.token_symbol
+      AND tn.address = t.to_address
+     WHERE t.token_symbol = $1
+       AND COALESCE(t.event_kind, 'transfer') = 'transfer'
+       AND t.from_address IS DISTINCT FROM t.to_address
+       AND t.from_address ~ '${WALLET_ADDRESS_REGEX}'
+       AND t.to_address ~ '${WALLET_ADDRESS_REGEX}'
+       AND t.timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+       AND COALESCE(t.amount_normalized, 0::numeric) >= $3::numeric
+     ORDER BY t.timestamp DESC, t.amount_normalized DESC
+     LIMIT $4`,
+    [tokenSymbol, safeDays, whaleThresholdAmount, safeLimit],
+  );
+
+  const [
+    dexDailyRes,
+    dexOverallRes,
+    dexEntitiesRes,
+    exchangeDailyRes,
+    exchangeEntitiesRes,
+    whaleFeedResInitial,
+  ] = await Promise.all([
+    dexDailyPromise,
+    dexOverallPromise,
+    dexEntitiesPromise,
+    exchangeDailyPromise,
+    exchangeEntitiesPromise,
+    whaleFeedPromise,
+  ]);
+
+  let whaleRows = whaleFeedResInitial.rows;
+  if (
+    whaleRows.length < FALLBACK_WHALE_FEED_MIN_ROWS &&
+    whaleThresholdAmount > 0
+  ) {
+    const fallbackRes = await queryImpl(
+      `SELECT
+         t.tx_hash,
+         t.event_index,
+         t.timestamp,
+         t.from_address,
+         fn.label AS from_label,
+         fn.label_type AS from_label_type,
+         t.to_address,
+         tn.label AS to_label,
+         tn.label_type AS to_label_type,
+         COALESCE(t.amount_normalized, 0::numeric) AS amount_normalized
+       FROM transactions t
+       LEFT JOIN nodes fn
+         ON fn.token_symbol = t.token_symbol
+        AND fn.address = t.from_address
+       LEFT JOIN nodes tn
+         ON tn.token_symbol = t.token_symbol
+        AND tn.address = t.to_address
+       WHERE t.token_symbol = $1
+         AND COALESCE(t.event_kind, 'transfer') = 'transfer'
+         AND t.from_address IS DISTINCT FROM t.to_address
+         AND t.from_address ~ '${WALLET_ADDRESS_REGEX}'
+         AND t.to_address ~ '${WALLET_ADDRESS_REGEX}'
+         AND t.timestamp >= ((NOW() AT TIME ZONE 'UTC')::date - ($2::integer - 1) * INTERVAL '1 day')
+         AND COALESCE(t.amount_normalized, 0::numeric) > 0::numeric
+       ORDER BY t.amount_normalized DESC, t.timestamp DESC
+       LIMIT $3`,
+      [tokenSymbol, safeDays, safeLimit],
+    );
+    if (fallbackRes.rows.length > whaleRows.length) {
+      whaleRows = [...fallbackRes.rows].sort(
+        (a, b) =>
+          new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
+      );
+    }
+  }
+
+  const dexMap = new Map<string, TokenDexFlowDayRecord>();
+  for (const row of dexDailyRes.rows) {
+    const bucketDate = String(row.bucket_date || "").slice(0, 10);
+    const buyVolume = Math.max(0, Number(row.buy_volume ?? 0));
+    const sellVolume = Math.max(0, Number(row.sell_volume ?? 0));
+    dexMap.set(bucketDate, {
+      bucketDate,
+      buyVolume,
+      sellVolume,
+      netFlow: buyVolume - sellVolume,
+      buyCount: Math.max(0, Number(row.buy_count ?? 0)),
+      sellCount: Math.max(0, Number(row.sell_count ?? 0)),
+      uniqueSwappers: Math.max(0, Number(row.unique_swappers ?? 0)),
+    });
+  }
+
+  let totalBuyVolume = 0;
+  let totalSellVolume = 0;
+  let totalBuyCount = 0;
+  let totalSellCount = 0;
+  const dexDaily: TokenDexFlowDayRecord[] = dateSeries.map((bucketDate) => {
+    const entry = dexMap.get(bucketDate);
+    if (entry) {
+      totalBuyVolume += entry.buyVolume;
+      totalSellVolume += entry.sellVolume;
+      totalBuyCount += entry.buyCount;
+      totalSellCount += entry.sellCount;
+      return entry;
+    }
+    return {
+      bucketDate,
+      buyVolume: 0,
+      sellVolume: 0,
+      netFlow: 0,
+      buyCount: 0,
+      sellCount: 0,
+      uniqueSwappers: 0,
+    };
+  });
+
+  const exchangeMap = new Map<string, TokenExchangeFlowDayRecord>();
+  for (const row of exchangeDailyRes.rows) {
+    const bucketDate = String(row.bucket_date || "").slice(0, 10);
+    const inflowVolume = Math.max(0, Number(row.inflow_volume ?? 0));
+    const outflowVolume = Math.max(0, Number(row.outflow_volume ?? 0));
+    exchangeMap.set(bucketDate, {
+      bucketDate,
+      inflowVolume,
+      outflowVolume,
+      netFlow: inflowVolume - outflowVolume,
+      inflowCount: Math.max(0, Number(row.inflow_count ?? 0)),
+      outflowCount: Math.max(0, Number(row.outflow_count ?? 0)),
+    });
+  }
+
+  let totalInflowVolume = 0;
+  let totalOutflowVolume = 0;
+  let totalInflowCount = 0;
+  let totalOutflowCount = 0;
+  const exchangeDaily: TokenExchangeFlowDayRecord[] = dateSeries.map(
+    (bucketDate) => {
+      const entry = exchangeMap.get(bucketDate);
+      if (entry) {
+        totalInflowVolume += entry.inflowVolume;
+        totalOutflowVolume += entry.outflowVolume;
+        totalInflowCount += entry.inflowCount;
+        totalOutflowCount += entry.outflowCount;
+        return entry;
+      }
+      return {
+        bucketDate,
+        inflowVolume: 0,
+        outflowVolume: 0,
+        netFlow: 0,
+        inflowCount: 0,
+        outflowCount: 0,
+      };
+    },
+  );
+
+  const entityFlowStats = new Map<
+    string,
+    { inflowVolume: number; outflowVolume: number; txCount: number }
+  >();
+  for (const row of [...dexEntitiesRes.rows, ...exchangeEntitiesRes.rows]) {
+    const addr = String(row.entity_address || "").trim();
+    if (!addr) continue;
+    entityFlowStats.set(addr, {
+      inflowVolume: Math.max(0, Number(row.inflow_volume ?? 0)),
+      outflowVolume: Math.max(0, Number(row.outflow_volume ?? 0)),
+      txCount: Math.max(0, Number(row.tx_count ?? 0)),
+    });
+  }
+
+  const entities: TokenFlowEntityRecord[] = Array.from(entityMetaMap.values())
+    .map((meta) => {
+      const stats = entityFlowStats.get(meta.address);
+      const inflowVolume = stats?.inflowVolume ?? 0;
+      const outflowVolume = stats?.outflowVolume ?? 0;
+      return {
+        address: meta.address,
+        label: meta.label,
+        labelType: meta.labelType,
+        category: meta.category,
+        inflowVolume,
+        outflowVolume,
+        netFlow: inflowVolume - outflowVolume,
+        txCount: stats?.txCount ?? 0,
+        currentBalance: meta.currentBalance,
+      };
+    })
+    .filter((entity) => entity.txCount > 0 || entity.currentBalance > 0)
+    .sort(
+      (a, b) =>
+        b.inflowVolume +
+        b.outflowVolume -
+        (a.inflowVolume + a.outflowVolume) ||
+        b.currentBalance - a.currentBalance,
+    )
+    .slice(0, 15);
+
+  const whaleTransfers: TokenWhaleTransferRecord[] = whaleRows.map((row) => {
+    const fromAddress = String(row.from_address || "").trim();
+    const toAddress = String(row.to_address || "").trim();
+    const amount = Math.max(0, Number(row.amount_normalized ?? 0));
+    const shareOfSupplyPct =
+      trackedSupply > 0
+        ? Math.min(
+            100,
+            Math.round(((amount / trackedSupply) * 100) * 1000) / 1000,
+          )
+        : 0;
+    const rawTs = row.timestamp ? new Date(row.timestamp) : new Date(0);
+    const timestamp = Number.isNaN(rawTs.getTime())
+      ? new Date(0).toISOString()
+      : rawTs.toISOString();
+
+    return {
+      txHash: String(row.tx_hash || ""),
+      eventIndex: Number(row.event_index ?? 0),
+      timestamp,
+      fromAddress,
+      fromLabel: row.from_label ? String(row.from_label) : null,
+      fromLabelType: row.from_label_type ? String(row.from_label_type) : null,
+      toAddress,
+      toLabel: row.to_label ? String(row.to_label) : null,
+      toLabelType: row.to_label_type ? String(row.to_label_type) : null,
+      amount,
+      shareOfSupplyPct,
+      category: classifyFlowCategory({
+        fromAddress,
+        toAddress,
+        poolSet,
+        exchangeSet,
+      }),
+    };
+  });
+
+  return {
+    tokenSymbol,
+    days: safeDays,
+    trackedSupply,
+    whaleThresholdAmount,
+    whaleThresholdPct: WHALE_THRESHOLD_PCT,
+    dex: {
+      poolAddresses,
+      totalBuyVolume,
+      totalSellVolume,
+      netFlow: totalBuyVolume - totalSellVolume,
+      totalBuyCount,
+      totalSellCount,
+      uniqueSwappers: Math.max(
+        0,
+        Number(dexOverallRes.rows[0]?.unique_swappers ?? 0),
+      ),
+      daily: dexDaily,
+    },
+    exchange: {
+      trackedEntityCount: exchangeAddresses.length,
+      totalInflowVolume,
+      totalOutflowVolume,
+      netFlow: totalInflowVolume - totalOutflowVolume,
+      totalInflowCount,
+      totalOutflowCount,
+      daily: exchangeDaily,
+    },
+    entities,
+    whaleTransfers,
+    computedAt: new Date().toISOString(),
+  };
 }

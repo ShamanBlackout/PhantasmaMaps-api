@@ -140,7 +140,180 @@ export interface TokenDailyMetricsRecord {
   avgTransferAmount: number;
   gasFeeCount?: number;
   gasFeeVolume?: number;
+  mintedAmount?: number;
+  burnedAmount?: number;
+  netIssuance?: number;
+  nakamotoCoefficient?: number;
+  hhiIndex?: number;
   updatedAt: Date | null;
+}
+
+export interface TokenIssuanceDayRecord {
+  bucketDate: string;
+  mintedAmount: number;
+  burnedAmount: number;
+  netIssuance: number;
+  mintCount: number;
+  burnCount: number;
+}
+
+export type TokenHolderBandKey =
+  | "shrimp"
+  | "fish"
+  | "dolphin"
+  | "shark"
+  | "whale";
+
+export interface TokenHolderBandRecord {
+  band: TokenHolderBandKey;
+  label: string;
+  rangeLabel: string;
+  holderCount: number;
+  totalBalance: number;
+  supplySharePct: number;
+}
+
+export type TokenDormancyBandKey =
+  | "active_30d"
+  | "dormant_30_90d"
+  | "dormant_90_180d"
+  | "dormant_180_365d"
+  | "dormant_365d_plus";
+
+export interface TokenDormancyBandRecord {
+  band: TokenDormancyBandKey;
+  label: string;
+  holderCount: number;
+  totalBalance: number;
+  supplySharePct: number;
+}
+
+export interface TokenVelocityDayRecord {
+  bucketDate: string;
+  transferVolume: number;
+  supply: number;
+  velocityPct: number;
+  transactionCount: number;
+}
+
+export interface TokenHealthAnalyticsRecord {
+  tokenSymbol: string;
+  days: number;
+  trackedSupply: number;
+  currentSupply: number;
+  holderCount: number;
+  concentration: {
+    nakamotoCoefficient: number;
+    hhiIndex: number;
+    hhiTier: "low" | "moderate" | "high";
+    giniCoefficient: number;
+    top10Share: number;
+    top50Share: number;
+    topWalletShare: number;
+  };
+  issuance: {
+    totalMinted: number;
+    totalBurned: number;
+    netIssuance: number;
+    daily: TokenIssuanceDayRecord[];
+  };
+  holderBands: TokenHolderBandRecord[];
+  dormancy: {
+    activeSupplyPct: number;
+    dormant90dPlusPct: number;
+    bands: TokenDormancyBandRecord[];
+  };
+  velocity: {
+    periodVolume: number;
+    periodTurnoverPct: number;
+    annualizedVelocity: number;
+    avgDailyVelocityPct: number;
+    daily: TokenVelocityDayRecord[];
+  };
+  computedAt: string;
+}
+
+export interface TokenDexFlowDayRecord {
+  bucketDate: string;
+  buyVolume: number;
+  sellVolume: number;
+  netFlow: number;
+  buyCount: number;
+  sellCount: number;
+  uniqueSwappers: number;
+}
+
+export interface TokenExchangeFlowDayRecord {
+  bucketDate: string;
+  inflowVolume: number;
+  outflowVolume: number;
+  netFlow: number;
+  inflowCount: number;
+  outflowCount: number;
+}
+
+export interface TokenFlowEntityRecord {
+  address: string;
+  label: string;
+  labelType: string | null;
+  category: "dex_pool" | "exchange";
+  inflowVolume: number;
+  outflowVolume: number;
+  netFlow: number;
+  txCount: number;
+  currentBalance: number;
+}
+
+export type TokenWhaleTransferCategory =
+  | "dex_buy"
+  | "dex_sell"
+  | "exchange_inflow"
+  | "exchange_outflow"
+  | "whale_transfer";
+
+export interface TokenWhaleTransferRecord {
+  txHash: string;
+  eventIndex: number;
+  timestamp: string;
+  fromAddress: string;
+  fromLabel: string | null;
+  fromLabelType: string | null;
+  toAddress: string;
+  toLabel: string | null;
+  toLabelType: string | null;
+  amount: number;
+  shareOfSupplyPct: number;
+  category: TokenWhaleTransferCategory;
+}
+
+export interface TokenFlowAnalyticsRecord {
+  tokenSymbol: string;
+  days: number;
+  trackedSupply: number;
+  whaleThresholdAmount: number;
+  whaleThresholdPct: number;
+  dex: {
+    poolAddresses: string[];
+    totalBuyVolume: number;
+    totalSellVolume: number;
+    netFlow: number;
+    totalBuyCount: number;
+    totalSellCount: number;
+    uniqueSwappers: number;
+    daily: TokenDexFlowDayRecord[];
+  };
+  exchange: {
+    trackedEntityCount: number;
+    totalInflowVolume: number;
+    totalOutflowVolume: number;
+    netFlow: number;
+    totalInflowCount: number;
+    totalOutflowCount: number;
+    daily: TokenExchangeFlowDayRecord[];
+  };
+  entities: TokenFlowEntityRecord[];
+  whaleTransfers: TokenWhaleTransferRecord[];
+  computedAt: string;
 }
 
 export interface TokenTopMoverRecord {
