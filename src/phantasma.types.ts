@@ -201,9 +201,13 @@ export interface TokenHealthAnalyticsRecord {
   days: number;
   trackedSupply: number;
   currentSupply: number;
+  untrackedSupply: number;
+  supplyCoveragePct: number;
   holderCount: number;
   concentration: {
-    nakamotoCoefficient: number;
+    nakamotoCoefficient: number | null;
+    nakamotoTrackedCoefficient: number;
+    supplyBasis: "current_supply" | "tracked_supply";
     hhiIndex: number;
     hhiTier: "low" | "moderate" | "high";
     giniCoefficient: number;

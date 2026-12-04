@@ -153,11 +153,31 @@ test("refreshTokenAnalyticsForDate handles event_kind, missing metadata, and wal
 test("computeConcentrationMetrics and computeHolderBands calculate Nakamoto, HHI, and 5 bands", () => {
   const conc = computeConcentrationMetrics([400, 300, 200, 50, 40, 10]);
   assert.equal(conc.trackedSupply, 1000);
+  assert.equal(conc.supplyBasis, "tracked_supply");
   assert.equal(conc.nakamotoCoefficient, 2); // 400 + 300 >= 500
+  assert.equal(conc.nakamotoTrackedCoefficient, 2);
   // Shares: 40%, 30%, 20%, 5%, 4%, 1% -> HHI = 1600 + 900 + 400 + 25 + 16 + 1 = 2942
   assert.equal(conc.hhiIndex, 2942);
   assert.equal(conc.hhiTier, "high");
   assert.equal(conc.topWalletShare, 40);
+
+  // Partial Gen3 supply coverage: balances sum to 700 out of 1000 currentSupply
+  const partialConc = computeConcentrationMetrics([350, 150, 100, 100], 1000);
+  assert.equal(partialConc.trackedSupply, 700);
+  assert.equal(partialConc.supplyBasis, "current_supply");
+  assert.equal(partialConc.nakamotoCoefficient, 2); // 350 + 150 >= 500
+  assert.equal(partialConc.nakamotoTrackedCoefficient, 1); // 350 >= 350
+  assert.equal(partialConc.topWalletShare, 35);
+  assert.equal(partialConc.top10Share, 70);
+  assert.equal(partialConc.hhiIndex, 1650); // 35^2 + 15^2 + 10^2 + 10^2 = 1225 + 225 + 100 + 100
+  assert.equal(partialConc.giniCoefficient, computeConcentrationMetrics([350, 150, 100, 100]).giniCoefficient);
+
+  // Sub-50% Gen3 supply coverage: balances sum to 400 out of 1000 currentSupply
+  const subHalfConc = computeConcentrationMetrics([250, 150], 1000);
+  assert.equal(subHalfConc.trackedSupply, 400);
+  assert.equal(subHalfConc.supplyBasis, "current_supply");
+  assert.equal(subHalfConc.nakamotoCoefficient, null);
+  assert.equal(subHalfConc.nakamotoTrackedCoefficient, 1);
 
   const cleanBands = computeHolderBands([60, 20, 5, 0.5, 0.02], 1000);
   assert.deepEqual(
@@ -274,11 +294,40 @@ test("getTokenHealthAnalytics and getTokenFlowAnalytics aggregate mocked DB rows
   });
 
   assert.equal(health.tokenSymbol, "SOUL");
+  assert.equal(health.untrackedSupply, 0);
+  assert.equal(health.supplyCoveragePct, 100);
+  assert.equal(health.concentration.supplyBasis, "current_supply");
   assert.equal(health.concentration.nakamotoCoefficient, 1);
+  assert.equal(health.concentration.nakamotoTrackedCoefficient, 1);
   assert.equal(health.issuance.netIssuance, 40);
   assert.equal(health.issuance.daily.length, 7);
   assert.equal(health.dormancy.activeSupplyPct, 70);
   assert.equal(health.velocity.periodVolume, 200);
+
+  const partialHealth = await getTokenHealthAnalytics("SOUL", 7, async (sql) => {
+    if (sql.includes("FROM token_metadata")) {
+      return { rows: [{ current_supply_normalized: "1000" }] };
+    }
+    if (sql.includes("FROM nodes") && !sql.includes("holder_activity")) {
+      return {
+        rows: [
+          { balance_normalized: "350" },
+          { balance_normalized: "150" },
+          { balance_normalized: "100" },
+          { balance_normalized: "100" },
+        ],
+      };
+    }
+    return { rows: [] };
+  });
+
+  assert.equal(partialHealth.trackedSupply, 700);
+  assert.equal(partialHealth.currentSupply, 1000);
+  assert.equal(partialHealth.untrackedSupply, 300);
+  assert.equal(partialHealth.supplyCoveragePct, 70);
+  assert.equal(partialHealth.concentration.supplyBasis, "current_supply");
+  assert.equal(partialHealth.concentration.nakamotoCoefficient, 2);
+  assert.equal(partialHealth.concentration.nakamotoTrackedCoefficient, 1);
 
   const flows = await getTokenFlowAnalytics("SOUL", 7, {
     poolAddresses: ["S3dCxj4CLFc5WsFwDMuzP85dygnRzsWo7NVaecHurU2VmMA"],

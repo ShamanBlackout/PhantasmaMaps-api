@@ -1073,9 +1073,13 @@ test("GET /analytics/tokens/:tokenSymbol/health and /flows validate tokenSymbol 
       days: days ?? 30,
       trackedSupply: 1000,
       currentSupply: 1000,
+      untrackedSupply: 0,
+      supplyCoveragePct: 100,
       holderCount: 42,
       concentration: {
         nakamotoCoefficient: 3,
+        nakamotoTrackedCoefficient: 3,
+        supplyBasis: "current_supply",
         hhiIndex: 1420.5,
         hhiTier: "low",
         giniCoefficient: 0.65,
