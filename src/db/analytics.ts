@@ -504,7 +504,14 @@ export async function refreshTokenAnalyticsForDate(
            ROW_NUMBER() OVER (ORDER BY balance_normalized DESC, address ASC) AS rank_desc,
            ROW_NUMBER() OVER (ORDER BY balance_normalized ASC, address ASC) AS rank_asc,
            COUNT(*) OVER () AS holder_total,
-           SUM(balance_normalized) OVER () AS balance_total
+           SUM(balance_normalized) OVER () AS balance_total,
+           COALESCE(
+             NULLIF(
+               (SELECT current_supply_normalized::numeric FROM token_metadata WHERE token_symbol = $1),
+               0::numeric
+             ),
+             SUM(balance_normalized) OVER ()
+           ) AS supply_denominator
          FROM today_balances
        ),
        scoped_transactions AS (
@@ -561,8 +568,8 @@ export async function refreshTokenAnalyticsForDate(
          (
            SELECT COALESCE(
              CASE
-               WHEN MAX(balance_total) > 0
-                 THEN LEAST(100::numeric, GREATEST(0::numeric, (SUM(CASE WHEN rank_desc <= 10 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric))
+               WHEN MAX(supply_denominator) > 0
+                 THEN LEAST(100::numeric, GREATEST(0::numeric, (SUM(CASE WHEN rank_desc <= 10 THEN balance_normalized ELSE 0::numeric END) / MAX(supply_denominator)) * 100::numeric))
                ELSE 0::numeric
              END,
              0::numeric
@@ -572,8 +579,8 @@ export async function refreshTokenAnalyticsForDate(
          (
            SELECT COALESCE(
              CASE
-               WHEN MAX(balance_total) > 0
-                 THEN LEAST(100::numeric, GREATEST(0::numeric, (SUM(CASE WHEN rank_desc <= 50 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric))
+               WHEN MAX(supply_denominator) > 0
+                 THEN LEAST(100::numeric, GREATEST(0::numeric, (SUM(CASE WHEN rank_desc <= 50 THEN balance_normalized ELSE 0::numeric END) / MAX(supply_denominator)) * 100::numeric))
                ELSE 0::numeric
              END,
              0::numeric
@@ -583,8 +590,8 @@ export async function refreshTokenAnalyticsForDate(
          (
            SELECT COALESCE(
              CASE
-               WHEN MAX(balance_total) > 0
-                 THEN LEAST(100::numeric, GREATEST(0::numeric, (MAX(CASE WHEN rank_desc = 1 THEN balance_normalized ELSE 0::numeric END) / MAX(balance_total)) * 100::numeric))
+               WHEN MAX(supply_denominator) > 0
+                 THEN LEAST(100::numeric, GREATEST(0::numeric, (MAX(CASE WHEN rank_desc = 1 THEN balance_normalized ELSE 0::numeric END) / MAX(supply_denominator)) * 100::numeric))
                ELSE 0::numeric
              END,
              0::numeric
@@ -664,7 +671,14 @@ export async function refreshTokenAnalyticsForDate(
            SELECT
              balance_normalized,
              SUM(balance_normalized) OVER (ORDER BY balance_normalized DESC, address ASC) AS cum_balance,
-             SUM(balance_normalized) OVER () AS total_balance
+             SUM(balance_normalized) OVER () AS total_balance,
+             COALESCE(
+               NULLIF(
+                 (SELECT current_supply_normalized::numeric FROM token_metadata WHERE token_symbol = $1),
+                 0::numeric
+               ),
+               SUM(balance_normalized) OVER ()
+             ) AS supply_denominator
            FROM wallet_daily_balances
            WHERE token_symbol = $1
              AND bucket_date = $2::date
@@ -679,11 +693,11 @@ export async function refreshTokenAnalyticsForDate(
                    SELECT
                      ROW_NUMBER() OVER (ORDER BY balance_normalized DESC) AS rn,
                      cum_balance,
-                     total_balance
+                     supply_denominator
                    FROM ranked_balances
                  ) s
-                 WHERE total_balance > 0::numeric
-                   AND cum_balance >= (total_balance * 0.5::numeric)
+                 WHERE supply_denominator > 0::numeric
+                   AND cum_balance >= (supply_denominator * 0.5::numeric)
                ),
                0
              ) AS nakamoto_coefficient,
@@ -692,8 +706,8 @@ export async function refreshTokenAnalyticsForDate(
                  SELECT ROUND(
                    SUM(
                      CASE
-                       WHEN total_balance > 0::numeric
-                         THEN POWER((balance_normalized / total_balance) * 100::numeric, 2)
+                       WHEN supply_denominator > 0::numeric
+                         THEN POWER((balance_normalized / supply_denominator) * 100::numeric, 2)
                        ELSE 0::numeric
                      END
                    ),
@@ -944,9 +958,14 @@ export function buildTrailingDateSeries(
   return dates;
 }
 
-export function computeConcentrationMetrics(balances: number[]): {
+export function computeConcentrationMetrics(
+  balances: number[],
+  supplyBase?: number,
+): {
   trackedSupply: number;
-  nakamotoCoefficient: number;
+  nakamotoCoefficient: number | null;
+  nakamotoTrackedCoefficient: number;
+  supplyBasis: "current_supply" | "tracked_supply";
   hhiIndex: number;
   hhiTier: "low" | "moderate" | "high";
   giniCoefficient: number;
@@ -960,10 +979,20 @@ export function computeConcentrationMetrics(balances: number[]): {
     .sort((a, b) => b - a);
 
   const trackedSupply = cleanBalances.reduce((acc, value) => acc + value, 0);
-  if (cleanBalances.length === 0 || trackedSupply <= 0) {
+  const parsedSupplyBase = Number(supplyBase);
+  const hasSupplyBase =
+    Number.isFinite(parsedSupplyBase) && parsedSupplyBase > 0;
+  const supplyBasis: "current_supply" | "tracked_supply" = hasSupplyBase
+    ? "current_supply"
+    : "tracked_supply";
+  const denominator = hasSupplyBase ? parsedSupplyBase : trackedSupply;
+
+  if (cleanBalances.length === 0 || trackedSupply <= 0 || denominator <= 0) {
     return {
       trackedSupply: 0,
-      nakamotoCoefficient: 0,
+      nakamotoCoefficient: null,
+      nakamotoTrackedCoefficient: 0,
+      supplyBasis,
       hhiIndex: 0,
       hhiTier: "low",
       giniCoefficient: 0,
@@ -974,8 +1003,8 @@ export function computeConcentrationMetrics(balances: number[]): {
   }
 
   let cumulative = 0;
-  let nakamotoCoefficient = 0;
-  const target50 = trackedSupply * 0.5;
+  let nakamotoCoefficient: number | null = null;
+  const target50 = denominator * 0.5;
   for (let i = 0; i < cleanBalances.length; i += 1) {
     cumulative += cleanBalances[i];
     if (cumulative >= target50) {
@@ -984,15 +1013,28 @@ export function computeConcentrationMetrics(balances: number[]): {
     }
   }
 
+  let cumulativeTracked = 0;
+  let nakamotoTrackedCoefficient = 0;
+  const target50Tracked = trackedSupply * 0.5;
+  for (let i = 0; i < cleanBalances.length; i += 1) {
+    cumulativeTracked += cleanBalances[i];
+    if (cumulativeTracked >= target50Tracked) {
+      nakamotoTrackedCoefficient = i + 1;
+      break;
+    }
+  }
+
   let hhiRaw = 0;
   for (const balance of cleanBalances) {
-    const sharePct = (balance / trackedSupply) * 100;
+    const sharePct = (balance / denominator) * 100;
     hhiRaw += sharePct * sharePct;
   }
   const hhiIndex = Math.round(hhiRaw * 10) / 10;
   const hhiTier: "low" | "moderate" | "high" =
     hhiIndex < 1500 ? "low" : hhiIndex < 2500 ? "moderate" : "high";
 
+  // Lorenz-curve Gini mathematically requires the sum of the observed balances (trackedSupply)
+  // rather than total currentSupply so the coefficient stays properly bounded in [0, 1].
   const ascending = [...cleanBalances].reverse();
   const n = ascending.length;
   let giniCoefficient = 0;
@@ -1007,12 +1049,12 @@ export function computeConcentrationMetrics(balances: number[]): {
 
   const topWalletShare = Math.min(
     100,
-    Math.round(((cleanBalances[0] / trackedSupply) * 100) * 100) / 100,
+    Math.round(((cleanBalances[0] / denominator) * 100) * 100) / 100,
   );
   const top10Share = Math.min(
     100,
     Math.round(
-      ((cleanBalances.slice(0, 10).reduce((s, v) => s + v, 0) / trackedSupply) *
+      ((cleanBalances.slice(0, 10).reduce((s, v) => s + v, 0) / denominator) *
         100) *
         100,
     ) / 100,
@@ -1020,7 +1062,7 @@ export function computeConcentrationMetrics(balances: number[]): {
   const top50Share = Math.min(
     100,
     Math.round(
-      ((cleanBalances.slice(0, 50).reduce((s, v) => s + v, 0) / trackedSupply) *
+      ((cleanBalances.slice(0, 50).reduce((s, v) => s + v, 0) / denominator) *
         100) *
         100,
     ) / 100,
@@ -1029,6 +1071,8 @@ export function computeConcentrationMetrics(balances: number[]): {
   return {
     trackedSupply,
     nakamotoCoefficient,
+    nakamotoTrackedCoefficient,
+    supplyBasis,
     hhiIndex,
     hhiTier,
     giniCoefficient,
@@ -1205,12 +1249,28 @@ export async function getTokenHealthAnalytics(
   const balances = holdersResult.rows.map((row) =>
     Number(row.balance_normalized ?? 0),
   );
-  const concentration = computeConcentrationMetrics(balances);
   const metadataSupply = Number(metaRow?.current_supply_normalized ?? 0);
-  const currentSupply =
-    Number.isFinite(metadataSupply) && metadataSupply > 0
-      ? metadataSupply
-      : concentration.trackedSupply;
+  const hasMetadataSupply =
+    Number.isFinite(metadataSupply) && metadataSupply > 0;
+  const concentration = computeConcentrationMetrics(
+    balances,
+    hasMetadataSupply ? metadataSupply : undefined,
+  );
+  const currentSupply = hasMetadataSupply
+    ? metadataSupply
+    : concentration.trackedSupply;
+  const untrackedSupply = Math.max(0, currentSupply - concentration.trackedSupply);
+  const supplyCoveragePct =
+    currentSupply > 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(((concentration.trackedSupply / currentSupply) * 100) * 100) /
+              100,
+          ),
+        )
+      : 0;
   const supplyDenominator =
     currentSupply > 0 ? currentSupply : concentration.trackedSupply;
   const holderCount = balances.length;
@@ -1348,9 +1408,13 @@ export async function getTokenHealthAnalytics(
     days: safeDays,
     trackedSupply: concentration.trackedSupply,
     currentSupply,
+    untrackedSupply,
+    supplyCoveragePct,
     holderCount,
     concentration: {
       nakamotoCoefficient: concentration.nakamotoCoefficient,
+      nakamotoTrackedCoefficient: concentration.nakamotoTrackedCoefficient,
+      supplyBasis: concentration.supplyBasis,
       hhiIndex: concentration.hhiIndex,
       hhiTier: concentration.hhiTier,
       giniCoefficient: concentration.giniCoefficient,
