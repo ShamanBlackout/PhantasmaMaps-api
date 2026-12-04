@@ -2,7 +2,12 @@ import type { Request, Response, Express } from "express";
 import { ApiError } from "../http/apiError";
 import { handleRouteError, sendSuccess } from "../http/responses";
 import type { ApiServerDeps } from "../http/deps";
-import { clampInt, isValidTokenSymbol, readPositiveInt } from "../http/params";
+import {
+  clampInt,
+  isValidAddress,
+  isValidTokenSymbol,
+  readPositiveInt,
+} from "../http/params";
 import type {
   TokenDailyMetricsRecord,
   TokenHighlightItem,
@@ -344,6 +349,133 @@ export function registerAnalyticsRoutes(
               ),
             ));
         sendSuccess(request, response, flows);
+      } catch (error: unknown) {
+        handleRouteError(response, error);
+      }
+    },
+  );
+
+  app.get(
+    "/analytics/tokens/:tokenSymbol/network",
+    (request: Request, response: Response, next) => {
+      const tokenSymbol = String(request.params.tokenSymbol)
+        .trim()
+        .toUpperCase();
+      const includeContracts = ["true", "1"].includes(
+        String(request.query.includeContracts ?? "")
+          .trim()
+          .toLowerCase(),
+      );
+      const limit = clampInt(
+        readPositiveInt(
+          request.query.limit ? String(request.query.limit) : undefined,
+          15,
+        ),
+        5,
+        50,
+      );
+      const cacheKey = `analytics-network:${tokenSymbol}:${includeContracts ? "all" : "p2k"}:${limit}`;
+      deps.cacheMiddlewareImpl(cacheKey, 5 * 60 * 1000)(
+        request,
+        response,
+        next,
+      );
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
+        if (!isValidTokenSymbol(tokenSymbol)) {
+          throw new ApiError(
+            400,
+            "TOKEN_SYMBOL_INVALID",
+            "tokenSymbol path parameter is invalid",
+            { tokenSymbol },
+          );
+        }
+
+        const includeContracts = ["true", "1"].includes(
+          String(request.query.includeContracts ?? "")
+            .trim()
+            .toLowerCase(),
+        );
+        const limit = clampInt(
+          readPositiveInt(
+            request.query.limit ? String(request.query.limit) : undefined,
+            15,
+          ),
+          5,
+          50,
+        );
+
+        const network = await (deps.getTokenNetworkAnalyticsImpl
+          ? deps.getTokenNetworkAnalyticsImpl(tokenSymbol, {
+              includeContracts,
+              limit,
+            })
+          : Promise.reject(
+              new ApiError(
+                503,
+                "INTERNAL_ERROR",
+                "Token network analytics handler is unavailable",
+              ),
+            ));
+        sendSuccess(request, response, network);
+      } catch (error: unknown) {
+        handleRouteError(response, error);
+      }
+    },
+  );
+
+  app.get(
+    "/tokens/:tokenSymbol/wallet-intel/:address",
+    (request: Request, response: Response, next) => {
+      const tokenSymbol = String(request.params.tokenSymbol)
+        .trim()
+        .toUpperCase();
+      const address = String(request.params.address ?? "").trim();
+      const cacheKey = `wallet-intel:${tokenSymbol}:${address}`;
+      deps.cacheMiddlewareImpl(cacheKey, 3 * 60 * 1000)(
+        request,
+        response,
+        next,
+      );
+    },
+    async (request: Request, response: Response) => {
+      try {
+        const tokenSymbol = String(request.params.tokenSymbol)
+          .trim()
+          .toUpperCase();
+        if (!isValidTokenSymbol(tokenSymbol)) {
+          throw new ApiError(
+            400,
+            "TOKEN_SYMBOL_INVALID",
+            "tokenSymbol path parameter is invalid",
+            { tokenSymbol },
+          );
+        }
+
+        const address = String(request.params.address ?? "").trim();
+        if (!isValidAddress(address)) {
+          throw new ApiError(
+            400,
+            "ADDRESS_INVALID",
+            "address path parameter is invalid",
+            { address },
+          );
+        }
+
+        const intel = await (deps.getWalletIntelImpl
+          ? deps.getWalletIntelImpl(tokenSymbol, address)
+          : Promise.reject(
+              new ApiError(
+                503,
+                "INTERNAL_ERROR",
+                "Wallet intel handler is unavailable",
+              ),
+            ));
+        sendSuccess(request, response, intel);
       } catch (error: unknown) {
         handleRouteError(response, error);
       }

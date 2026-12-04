@@ -391,3 +391,89 @@ export interface TokenEventMatch {
   value: string;
   chainName: string;
 }
+
+export interface TokenOverlapPairRecord {
+  tokenSymbol: string;
+  sharedHolders: number;
+  otherTokenHolders: number;
+  baseOverlapPct: number;
+  jaccardPct: number;
+  sharedBaseBalance: number;
+  sharedBaseSupplyPct: number;
+}
+
+export interface TokenMultiTokenWhaleRecord {
+  address: string;
+  label: string | null;
+  labelType: string | null;
+  baseBalance: number;
+  baseSharePct: number;
+  tokenCount: number;
+  otherTokens: Array<{ tokenSymbol: string; balance: number }>;
+}
+
+export interface TokenCentralityNodeRecord {
+  address: string;
+  label: string | null;
+  labelType: string | null;
+  balance: number;
+  degree: number;
+  totalVolume: number;
+  twoHopReach: number;
+  pageRankScore: number;
+  centralityScore: number;
+  rank: number;
+}
+
+export interface TokenLabelTransitionRecord {
+  id: string;
+  address: string;
+  previousLabel: string | null;
+  previousLabelType: string | null;
+  newLabel: string | null;
+  newLabelType: string | null;
+  labelSource: string | null;
+  labelConfidence: number | null;
+  changedAt: string;
+}
+
+export interface TokenNetworkAnalyticsRecord {
+  tokenSymbol: string;
+  includeContracts: boolean;
+  baseHolderCount: number;
+  multiTokenHolderCount: number;
+  multiTokenSharePct: number;
+  overlapPairs: TokenOverlapPairRecord[];
+  smartMoneyHolders: TokenMultiTokenWhaleRecord[];
+  centrality: {
+    totalConnectedNodes: number;
+    topNodes: TokenCentralityNodeRecord[];
+  };
+  labelTransitions: TokenLabelTransitionRecord[];
+  computedAt: string;
+}
+
+export interface WalletPortfolioHoldingRecord {
+  tokenSymbol: string;
+  balance: number;
+  sharePct: number;
+  label: string | null;
+  labelType: string | null;
+  isCurrentToken: boolean;
+}
+
+export interface WalletIntelRecord {
+  tokenSymbol: string;
+  address: string;
+  holdings: WalletPortfolioHoldingRecord[];
+  centrality: {
+    rank: number | null;
+    totalConnectedNodes: number;
+    centralityScore: number;
+    degree: number;
+    totalVolume: number;
+    twoHopReach: number;
+  } | null;
+  labelHistory: TokenLabelTransitionRecord[];
+  computedAt: string;
+}

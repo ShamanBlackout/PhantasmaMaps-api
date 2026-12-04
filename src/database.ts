@@ -73,4 +73,6 @@ export {
   getTokenTopMovers,
   getTokenHealthAnalytics,
   getTokenFlowAnalytics,
+  getTokenNetworkAnalytics,
+  getWalletIntel,
 } from "./db/analytics";

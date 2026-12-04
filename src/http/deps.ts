@@ -23,6 +23,8 @@ import {
   getTokenTopMovers,
   getTokenHealthAnalytics,
   getTokenFlowAnalytics,
+  getTokenNetworkAnalytics,
+  getWalletIntel,
   getLabeledNodes,
   searchTokenHolders,
   getWalletSummaries,
@@ -101,6 +103,8 @@ export type ApiServerDeps = {
   ) => Promise<unknown[]>;
   getTokenHealthAnalyticsImpl?: typeof getTokenHealthAnalytics;
   getTokenFlowAnalyticsImpl?: typeof getTokenFlowAnalytics;
+  getTokenNetworkAnalyticsImpl?: typeof getTokenNetworkAnalytics;
+  getWalletIntelImpl?: typeof getWalletIntel;
   getLabeledNodesImpl: (options: {
     tokenSymbol?: string;
     label?: string;
@@ -180,6 +184,8 @@ export const defaultDeps: ApiServerDeps = {
   getTokenTopMoversImpl: getTokenTopMovers,
   getTokenHealthAnalyticsImpl: getTokenHealthAnalytics,
   getTokenFlowAnalyticsImpl: getTokenFlowAnalytics,
+  getTokenNetworkAnalyticsImpl: getTokenNetworkAnalytics,
+  getWalletIntelImpl: getWalletIntel,
   getLabeledNodesImpl: getLabeledNodes,
   getTokenPriceImpl: tokenPriceService.getQuote,
   getSaturnListedTokensImpl: tokenPriceService.getSaturnListedTokens,

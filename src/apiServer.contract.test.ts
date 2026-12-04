@@ -1167,3 +1167,65 @@ test("GET /analytics/tokens/:tokenSymbol/health and /flows validate tokenSymbol 
   assert.equal(badFlowsRes.status, 400);
   assert.equal(badFlowsRes.body?.error?.code, "TOKEN_SYMBOL_INVALID");
 });
+
+test("GET /analytics/tokens/:tokenSymbol/network and /tokens/:tokenSymbol/wallet-intel/:address validate inputs and return contract", async () => {
+  const deps = createDeps();
+  let capturedNetworkArgs: unknown[] = [];
+  let capturedWalletArgs: unknown[] = [];
+
+  deps.getTokenNetworkAnalyticsImpl = async (tokenSymbol, options) => {
+    capturedNetworkArgs = [
+      tokenSymbol,
+      options?.includeContracts,
+      options?.limit,
+    ];
+    return {
+      tokenSymbol,
+      includeContracts: Boolean(options?.includeContracts),
+      baseHolderCount: 100,
+      multiTokenHolderCount: 60,
+      multiTokenSharePct: 60,
+      overlapPairs: [],
+      smartMoneyHolders: [],
+      centrality: { totalConnectedNodes: 10, topNodes: [] },
+      labelTransitions: [],
+      computedAt: "2026-12-03T18:00:00.000Z",
+    };
+  };
+
+  deps.getWalletIntelImpl = async (tokenSymbol, address) => {
+    capturedWalletArgs = [tokenSymbol, address];
+    return {
+      tokenSymbol,
+      address,
+      holdings: [],
+      centrality: null,
+      labelHistory: [],
+      computedAt: "2026-12-03T18:00:00.000Z",
+    };
+  };
+
+  const app = createApiApp(deps);
+
+  const networkRes = await request(app).get(
+    "/analytics/tokens/soul/network?includeContracts=true&limit=25",
+  );
+  assert.equal(networkRes.status, 200);
+  assert.deepEqual(capturedNetworkArgs, ["SOUL", true, 25]);
+  assert.equal(networkRes.body?.data?.includeContracts, true);
+
+  const walletRes = await request(app).get(
+    "/tokens/soul/wallet-intel/P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF",
+  );
+  assert.equal(walletRes.status, 200);
+  assert.deepEqual(capturedWalletArgs, [
+    "SOUL",
+    "P2K8mNxHvT3qAaBpFsuWcY9JeGKd4kQ7Rmj6CiDyEF",
+  ]);
+
+  const badAddressRes = await request(app).get(
+    "/tokens/SOUL/wallet-intel/bad-addr",
+  );
+  assert.equal(badAddressRes.status, 400);
+  assert.equal(badAddressRes.body?.error?.code, "ADDRESS_INVALID");
+});
