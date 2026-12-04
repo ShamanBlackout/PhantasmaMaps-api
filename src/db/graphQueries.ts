@@ -799,25 +799,73 @@ export async function getAddressConnections(
     counterparty: string;
     totalVolume: number;
     transactionCount: number;
+    sentVolume: number;
+    receivedVolume: number;
+    sentCount: number;
+    receivedCount: number;
   }>
 > {
   const result = await queryReadWithRetry(
-    `SELECT
-       counterparty,
-       total_volume,
-       transaction_count
-    FROM public.address_connections
-     WHERE token_symbol = $1
-       AND address = $2
-     ORDER BY total_volume DESC`,
+    `WITH tx_dir AS (
+       SELECT
+         counterparty,
+         COALESCE(SUM(sent_volume), 0::numeric) AS sent_volume,
+         COALESCE(SUM(received_volume), 0::numeric) AS received_volume,
+         SUM(sent_count)::integer AS sent_count,
+         SUM(received_count)::integer AS received_count
+       FROM (
+         SELECT
+           to_address AS counterparty,
+           COALESCE(amount_normalized, 0::numeric) AS sent_volume,
+           0::numeric AS received_volume,
+           1 AS sent_count,
+           0 AS received_count
+         FROM public.transactions
+         WHERE token_symbol = $1
+           AND from_address = $2
+           AND COALESCE(event_kind, 'transfer') = 'transfer'
+           AND from_address IS DISTINCT FROM to_address
+         UNION ALL
+         SELECT
+           from_address AS counterparty,
+           0::numeric AS sent_volume,
+           COALESCE(amount_normalized, 0::numeric) AS received_volume,
+           0 AS sent_count,
+           1 AS received_count
+         FROM public.transactions
+         WHERE token_symbol = $1
+           AND to_address = $2
+           AND COALESCE(event_kind, 'transfer') = 'transfer'
+           AND from_address IS DISTINCT FROM to_address
+       ) directional
+       GROUP BY counterparty
+     )
+     SELECT
+       ac.counterparty,
+       ac.total_volume,
+       ac.transaction_count,
+       COALESCE(td.sent_volume, 0::numeric) AS sent_volume,
+       COALESCE(td.received_volume, 0::numeric) AS received_volume,
+       COALESCE(td.sent_count, 0) AS sent_count,
+       COALESCE(td.received_count, 0) AS received_count
+     FROM public.address_connections ac
+     LEFT JOIN tx_dir td
+       ON td.counterparty = ac.counterparty
+     WHERE ac.token_symbol = $1
+       AND ac.address = $2
+     ORDER BY ac.total_volume DESC`,
     [tokenSymbol, address],
     "get_address_connections",
   );
 
   return result.rows.map((row) => ({
     counterparty: String(row.counterparty),
-    totalVolume: Number(row.total_volume),
-    transactionCount: Number(row.transaction_count),
+    totalVolume: Number(row.total_volume) || 0,
+    transactionCount: Number(row.transaction_count) || 0,
+    sentVolume: Number(row.sent_volume) || 0,
+    receivedVolume: Number(row.received_volume) || 0,
+    sentCount: Number(row.sent_count) || 0,
+    receivedCount: Number(row.received_count) || 0,
   }));
 }
 
