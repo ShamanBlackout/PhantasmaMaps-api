@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { databasePool } from "./connection";
-import { findAddressPaths, getFullTokenGraph } from "./graphQueries";
+import {
+  findAddressPaths,
+  getAddressConnections,
+  getFullTokenGraph,
+} from "./graphQueries";
 
 const transfers: Array<[string, string]> = [
   ["S", "A"],
@@ -216,4 +220,59 @@ test("getFullTokenGraph in max mode reads aggregated address_connections and fal
   assert.equal(fallback.edges.length, 1);
   assert.equal(fallback.edges[0].id, "PA->PC");
   assert.equal(fallback.edges[0].metadata?.transactionCount, 3);
+});
+
+test("getAddressConnections returns directional sent/received breakdown per counterparty", async (t) => {
+  let capturedSql = "";
+  t.mock.method(databasePool, "query", (async (text: string) => {
+    capturedSql = text;
+    return rowsResult([
+      {
+        counterparty: "P2KDuMWNtP1LRwZee6nWu3gKypnAf8mSTBS5yzwAeLUiUyg",
+        total_volume: "501000",
+        transaction_count: 2,
+        sent_volume: "0",
+        received_volume: "501000",
+        sent_count: 0,
+        received_count: 2,
+      },
+      {
+        counterparty: "P2K3pjd8RokaqxrDrYzE5Ff4p14rkmGjFadpULuJjDVBWkA",
+        total_volume: "1641000",
+        transaction_count: 4,
+        sent_volume: "1641000",
+        received_volume: "0",
+        sent_count: 4,
+        received_count: 0,
+      },
+    ]);
+  }) as never);
+
+  const connections = await getAddressConnections(
+    "SOUL",
+    "P2K5Ken3qn2jNVrhFHmjAEWGwX8deegJBAy8Kqo5Vsqtenz",
+  );
+
+  assert.match(capturedSql, /UNION ALL/i);
+  assert.match(capturedSql, /COALESCE\(event_kind, 'transfer'\) = 'transfer'/);
+  assert.deepEqual(connections, [
+    {
+      counterparty: "P2KDuMWNtP1LRwZee6nWu3gKypnAf8mSTBS5yzwAeLUiUyg",
+      totalVolume: 501000,
+      transactionCount: 2,
+      sentVolume: 0,
+      receivedVolume: 501000,
+      sentCount: 0,
+      receivedCount: 2,
+    },
+    {
+      counterparty: "P2K3pjd8RokaqxrDrYzE5Ff4p14rkmGjFadpULuJjDVBWkA",
+      totalVolume: 1641000,
+      transactionCount: 4,
+      sentVolume: 1641000,
+      receivedVolume: 0,
+      sentCount: 4,
+      receivedCount: 0,
+    },
+  ]);
 });
