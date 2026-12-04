@@ -5,9 +5,12 @@ import {
   classifyFlowCategory,
   computeConcentrationMetrics,
   computeHolderBands,
+  computeNetworkCentrality,
   getTokenFlowAnalytics,
   getTokenHealthAnalytics,
+  getTokenNetworkAnalytics,
   getTokenTopMovers,
+  getWalletIntel,
   refreshTokenAnalyticsForDate,
 } from "./analytics";
 import { databasePool } from "./connection";
@@ -355,4 +358,176 @@ test("getTokenHealthAnalytics and getTokenFlowAnalytics aggregate mocked DB rows
   assert.equal(flows.dex.uniqueSwappers, 2);
   assert.equal(flows.exchange.netFlow, -40);
   assert.equal(flows.whaleTransfers[0]?.category, "exchange_outflow");
+});
+
+test("computeNetworkCentrality ranks hub nodes highest and computes twoHopReach", () => {
+  const res = computeNetworkCentrality([
+    { address: "HUB", counterparty: "A", totalVolume: 500 },
+    { address: "HUB", counterparty: "B", totalVolume: 400 },
+    { address: "HUB", counterparty: "C", totalVolume: 300 },
+    { address: "A", counterparty: "D", totalVolume: 50 },
+  ]);
+
+  assert.equal(res.totalConnectedNodes, 5);
+  assert.equal(res.topNodes[0]?.address, "HUB");
+  assert.equal(res.topNodes[0]?.rank, 1);
+  assert.equal(res.topNodes[0]?.degree, 3);
+  assert.equal(res.topNodes[0]?.twoHopReach, 4); // deg(A)=2 + deg(B)=1 + deg(C)=1
+  assert.ok((res.topNodes[0]?.centralityScore ?? 0) > (res.topNodes[1]?.centralityScore ?? 0));
+});
+
+test("getTokenNetworkAnalytics and getWalletIntel aggregate overlap, centrality, and label history", async () => {
+  const network = await getTokenNetworkAnalytics("SOUL", {
+    includeContracts: false,
+    limit: 10,
+    queryImpl: async (sql, params) => {
+      if (sql.includes("AS multi_token_holder_count")) {
+        assert.equal(params?.[1], "^P[a-zA-Z0-9]{20,}$");
+        return {
+          rows: [
+            {
+              base_holder_count: 100,
+              base_supply: "1000000",
+              multi_token_holder_count: 75,
+            },
+          ],
+        };
+      }
+      if (sql.includes("AS shared_holders")) {
+        return {
+          rows: [
+            {
+              token_symbol: "KCAL",
+              shared_holders: 80,
+              other_holders: 160,
+              shared_base_balance: "500000",
+            },
+          ],
+        };
+      }
+      if (sql.includes("AS other_tokens")) {
+        return {
+          rows: [
+            {
+              address: "P2KHub111111111111111111111111111111",
+              label: "Hub",
+              label_type: "hub",
+              base_balance: "200000",
+              token_count: 3,
+              other_tokens: [
+                { tokenSymbol: "KCAL", balance: 50000 },
+                { tokenSymbol: "TAZ", balance: 1000 },
+              ],
+            },
+          ],
+        };
+      }
+      if (sql.includes("FROM public.address_connections")) {
+        return {
+          rows: [
+            {
+              address: "P2KHub111111111111111111111111111111",
+              counterparty: "P2KPeer11111111111111111111111111111",
+              total_volume: "5000",
+            },
+          ],
+        };
+      }
+      if (sql.includes("FROM public.node_label_history")) {
+        return {
+          rows: [
+            {
+              id: "12",
+              address: "P2KHub111111111111111111111111111111",
+              previous_label: "Accumulator",
+              previous_label_type: "accumulator",
+              new_label: "Hub",
+              new_label_type: "hub",
+              label_source: "heuristic_rubric_v2",
+              label_confidence: "0.99",
+              changed_at: "2026-12-01T17:09:40.000Z",
+            },
+          ],
+        };
+      }
+      if (sql.includes("address = ANY")) {
+        return {
+          rows: [
+            {
+              address: "P2KHub111111111111111111111111111111",
+              label: "Hub",
+              label_type: "hub",
+              balance_normalized: "200000",
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    },
+  });
+
+  assert.equal(network.multiTokenSharePct, 75);
+  assert.equal(network.overlapPairs[0]?.tokenSymbol, "KCAL");
+  assert.equal(network.overlapPairs[0]?.baseOverlapPct, 80);
+  assert.equal(network.smartMoneyHolders[0]?.otherTokens.length, 2);
+  assert.equal(network.centrality.topNodes[0]?.address, "P2KHub111111111111111111111111111111");
+  assert.equal(network.labelTransitions[0]?.newLabel, "Hub");
+
+  const wallet = await getWalletIntel(
+    "SOUL",
+    "P2KHub111111111111111111111111111111",
+    async (sql) => {
+      if (sql.includes("LEFT JOIN public.token_metadata")) {
+        return {
+          rows: [
+            {
+              token_symbol: "SOUL",
+              balance_normalized: "200000",
+              label: "Hub",
+              label_type: "hub",
+              current_supply: "1000000",
+            },
+            {
+              token_symbol: "KCAL",
+              balance_normalized: "50000",
+              label: null,
+              label_type: null,
+              current_supply: "500000",
+            },
+          ],
+        };
+      }
+      if (sql.includes("FROM public.address_connections")) {
+        return {
+          rows: [
+            {
+              address: "P2KHub111111111111111111111111111111",
+              counterparty: "P2KPeer11111111111111111111111111111",
+              total_volume: "5000",
+            },
+          ],
+        };
+      }
+      return {
+        rows: [
+          {
+            id: "12",
+            address: "P2KHub111111111111111111111111111111",
+            previous_label: "Accumulator",
+            previous_label_type: "accumulator",
+            new_label: "Hub",
+            new_label_type: "hub",
+            label_source: "heuristic_rubric_v2",
+            label_confidence: "0.99",
+            changed_at: "2026-12-01T17:09:40.000Z",
+          },
+        ],
+      };
+    },
+  );
+
+  assert.equal(wallet.holdings.length, 2);
+  assert.equal(wallet.holdings[0]?.sharePct, 20);
+  assert.equal(wallet.centrality?.rank, 1);
+  assert.equal(wallet.labelHistory[0]?.previousLabel, "Accumulator");
 });

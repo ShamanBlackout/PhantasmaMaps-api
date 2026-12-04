@@ -1,5 +1,6 @@
 import { type QueryResultRow } from "pg";
 import {
+  type TokenCentralityNodeRecord,
   type TokenDailyMetricsRecord,
   type TokenDexFlowDayRecord,
   type TokenDormancyBandKey,
@@ -11,16 +12,23 @@ import {
   type TokenHolderBandKey,
   type TokenHolderBandRecord,
   type TokenIssuanceDayRecord,
+  type TokenLabelTransitionRecord,
+  type TokenMultiTokenWhaleRecord,
+  type TokenNetworkAnalyticsRecord,
+  type TokenOverlapPairRecord,
   type TokenTopMoverRecord,
   type TokenVelocityDayRecord,
   type TokenWhaleTransferCategory,
   type TokenWhaleTransferRecord,
+  type WalletIntelRecord,
+  type WalletPortfolioHoldingRecord,
 } from "../phantasma.types";
 import { parseSaturnPoolAddresses } from "../saturnTradesService";
 import { databasePool, withDatabaseTransaction } from "./connection";
 import { getAvailableTokens } from "./graphQueries";
 
 const WALLET_ADDRESS_REGEX = "^[PS][a-zA-Z0-9]{20,}$";
+const USER_WALLET_ADDRESS_REGEX = "^P[a-zA-Z0-9]{20,}$";
 const NULL_BURN_ADDRESS = "S1111111111111111111111111111111111";
 const WHALE_THRESHOLD_PCT = 0.05;
 const FALLBACK_WHALE_FEED_MIN_ROWS = 10;
@@ -1880,6 +1888,603 @@ export async function getTokenFlowAnalytics(
     },
     entities,
     whaleTransfers,
+    computedAt: new Date().toISOString(),
+  };
+}
+
+function mapLabelTransitionRow(row: QueryResultRow): TokenLabelTransitionRecord {
+  const rawDate = row.changed_at ? new Date(row.changed_at) : new Date(0);
+  const changedAt = Number.isNaN(rawDate.getTime())
+    ? new Date(0).toISOString()
+    : rawDate.toISOString();
+  const confidenceRaw = Number(row.label_confidence);
+  return {
+    id: String(row.id ?? ""),
+    address: String(row.address ?? ""),
+    previousLabel: row.previous_label ? String(row.previous_label) : null,
+    previousLabelType: row.previous_label_type
+      ? String(row.previous_label_type)
+      : null,
+    newLabel: row.new_label ? String(row.new_label) : null,
+    newLabelType: row.new_label_type ? String(row.new_label_type) : null,
+    labelSource: row.label_source ? String(row.label_source) : null,
+    labelConfidence: Number.isFinite(confidenceRaw) ? confidenceRaw : null,
+    changedAt,
+  };
+}
+
+export interface ComputedCentralityNode {
+  address: string;
+  degree: number;
+  totalVolume: number;
+  twoHopReach: number;
+  pageRankScore: number;
+  centralityScore: number;
+  rank: number;
+}
+
+export function computeNetworkCentrality(
+  edges: Array<{
+    address: string;
+    counterparty: string;
+    totalVolume: number;
+  }>,
+  limit = 15,
+): {
+  totalConnectedNodes: number;
+  rankedMap: Map<string, ComputedCentralityNode>;
+  topNodes: ComputedCentralityNode[];
+} {
+  const adj = new Map<string, Map<string, number>>();
+  for (const edge of Array.isArray(edges) ? edges : []) {
+    const a = String(edge?.address || "").trim();
+    const b = String(edge?.counterparty || "").trim();
+    if (!a || !b || a === b) continue;
+    const vol = Math.max(0, Number(edge?.totalVolume) || 0);
+
+    let mapA = adj.get(a);
+    if (!mapA) {
+      mapA = new Map();
+      adj.set(a, mapA);
+    }
+    const existingA = mapA.get(b) ?? 0;
+    if (vol >= existingA) mapA.set(b, vol);
+
+    let mapB = adj.get(b);
+    if (!mapB) {
+      mapB = new Map();
+      adj.set(b, mapB);
+    }
+    const existingB = mapB.get(a) ?? 0;
+    if (vol >= existingB) mapB.set(a, vol);
+  }
+
+  const nodeIds = Array.from(adj.keys());
+  const n = nodeIds.length;
+  if (n === 0) {
+    return {
+      totalConnectedNodes: 0,
+      rankedMap: new Map(),
+      topNodes: [],
+    };
+  }
+
+  const degreeById = new Map<string, number>();
+  const volumeById = new Map<string, number>();
+  const weightSumById = new Map<string, number>();
+
+  for (const id of nodeIds) {
+    const neighbors = adj.get(id)!;
+    degreeById.set(id, neighbors.size);
+    let volSum = 0;
+    let wSum = 0;
+    for (const v of neighbors.values()) {
+      volSum += v;
+      wSum += Math.log1p(v) + 1;
+    }
+    volumeById.set(id, volSum);
+    weightSumById.set(id, wSum > 0 ? wSum : 1);
+  }
+
+  let ranks = new Map<string, number>();
+  const initVal = 1 / n;
+  for (const id of nodeIds) {
+    ranks.set(id, initVal);
+  }
+
+  const damping = 0.85;
+  const teleport = (1 - damping) / n;
+  for (let iter = 0; iter < 6; iter += 1) {
+    const nextRanks = new Map<string, number>();
+    for (const id of nodeIds) {
+      nextRanks.set(id, teleport);
+    }
+    for (const id of nodeIds) {
+      const currRank = ranks.get(id) ?? 0;
+      const wSum = weightSumById.get(id) ?? 1;
+      const neighbors = adj.get(id)!;
+      for (const [nbId, vol] of neighbors.entries()) {
+        const weight = Math.log1p(vol) + 1;
+        nextRanks.set(
+          nbId,
+          (nextRanks.get(nbId) ?? teleport) + damping * currRank * (weight / wSum),
+        );
+      }
+    }
+    ranks = nextRanks;
+  }
+
+  let maxDegree = 1;
+  let maxVolume = 1;
+  let maxPageRank = 1e-9;
+  for (const id of nodeIds) {
+    maxDegree = Math.max(maxDegree, degreeById.get(id) ?? 0);
+    maxVolume = Math.max(maxVolume, volumeById.get(id) ?? 0);
+    maxPageRank = Math.max(maxPageRank, ranks.get(id) ?? 0);
+  }
+
+  const logMaxDegree = Math.log1p(maxDegree) || 1;
+  const logMaxVolume = Math.log1p(maxVolume) || 1;
+
+  const computedList: ComputedCentralityNode[] = nodeIds.map((id) => {
+    const degree = degreeById.get(id) ?? 0;
+    const totalVolume = volumeById.get(id) ?? 0;
+    const pageRankScore = ranks.get(id) ?? 0;
+    let twoHopReach = 0;
+    for (const nbId of adj.get(id)!.keys()) {
+      twoHopReach += degreeById.get(nbId) ?? 0;
+    }
+
+    const degNorm = Math.log1p(degree) / logMaxDegree;
+    const volNorm = Math.log1p(totalVolume) / logMaxVolume;
+    const prNorm = pageRankScore / maxPageRank;
+    const centralityScore =
+      Math.round((degNorm * 40 + volNorm * 35 + prNorm * 25) * 10) / 10;
+
+    return {
+      address: id,
+      degree,
+      totalVolume,
+      twoHopReach,
+      pageRankScore: Math.round(pageRankScore * 100000) / 100000,
+      centralityScore,
+      rank: 0,
+    };
+  });
+
+  computedList.sort(
+    (a, b) =>
+      b.centralityScore - a.centralityScore ||
+      b.degree - a.degree ||
+      b.totalVolume - a.totalVolume ||
+      a.address.localeCompare(b.address),
+  );
+
+  const rankedMap = new Map<string, ComputedCentralityNode>();
+  computedList.forEach((node, index) => {
+    node.rank = index + 1;
+    rankedMap.set(node.address, node);
+  });
+
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 15)));
+  return {
+    totalConnectedNodes: n,
+    rankedMap,
+    topNodes: computedList.slice(0, safeLimit),
+  };
+}
+
+export async function getTokenNetworkAnalytics(
+  tokenSymbol: string,
+  options: {
+    includeContracts?: boolean;
+    limit?: number;
+    queryImpl?: SqlQueryFn;
+  } = {},
+): Promise<TokenNetworkAnalyticsRecord> {
+  const includeContracts = Boolean(options.includeContracts);
+  const safeLimit = Math.max(5, Math.min(50, Math.floor(options.limit || 15)));
+  const queryImpl =
+    options.queryImpl ?? databasePool.query.bind(databasePool);
+  const addressRegex = includeContracts
+    ? WALLET_ADDRESS_REGEX
+    : USER_WALLET_ADDRESS_REGEX;
+
+  const [
+    baseStatsResult,
+    overlapResult,
+    smartMoneyResult,
+    edgesResult,
+    transitionsResult,
+  ] = await Promise.all([
+    queryImpl(
+      `WITH base_holders AS (
+         SELECT address, COALESCE(balance_normalized, 0::numeric) AS balance_normalized
+         FROM public.nodes
+         WHERE token_symbol = $1
+           AND address <> '${NULL_BURN_ADDRESS}'
+           AND address ~ $2
+           AND COALESCE(balance_normalized, 0::numeric) > 0::numeric
+       ),
+       multi_holders AS (
+         SELECT COUNT(DISTINCT n.address)::integer AS multi_count
+         FROM public.nodes n
+         INNER JOIN base_holders bh ON bh.address = n.address
+         WHERE n.token_symbol <> $1
+           AND COALESCE(n.balance_normalized, 0::numeric) > 0::numeric
+       )
+       SELECT
+         (SELECT COUNT(*)::integer FROM base_holders) AS base_holder_count,
+         (SELECT COALESCE(SUM(balance_normalized), 0::numeric) FROM base_holders) AS base_supply,
+         (SELECT multi_count FROM multi_holders) AS multi_token_holder_count`,
+      [tokenSymbol, addressRegex],
+    ),
+    queryImpl(
+      `WITH base_holders AS (
+         SELECT address, COALESCE(balance_normalized, 0::numeric) AS balance_normalized
+         FROM public.nodes
+         WHERE token_symbol = $1
+           AND address <> '${NULL_BURN_ADDRESS}'
+           AND address ~ $2
+           AND COALESCE(balance_normalized, 0::numeric) > 0::numeric
+       ),
+       other_counts AS (
+         SELECT token_symbol, COUNT(*)::integer AS other_holders
+         FROM public.nodes
+         WHERE token_symbol <> $1
+           AND address <> '${NULL_BURN_ADDRESS}'
+           AND address ~ $2
+           AND COALESCE(balance_normalized, 0::numeric) > 0::numeric
+         GROUP BY token_symbol
+       )
+       SELECT
+         n.token_symbol,
+         COUNT(*)::integer AS shared_holders,
+         COALESCE(oc.other_holders, COUNT(*)::integer) AS other_holders,
+         COALESCE(SUM(bh.balance_normalized), 0::numeric) AS shared_base_balance
+       FROM public.nodes n
+       INNER JOIN base_holders bh ON bh.address = n.address
+       LEFT JOIN other_counts oc ON oc.token_symbol = n.token_symbol
+       WHERE n.token_symbol <> $1
+         AND COALESCE(n.balance_normalized, 0::numeric) > 0::numeric
+       GROUP BY n.token_symbol, oc.other_holders
+       ORDER BY shared_holders DESC, shared_base_balance DESC
+       LIMIT 12`,
+      [tokenSymbol, addressRegex],
+    ),
+    queryImpl(
+      `WITH base_holders AS (
+         SELECT
+           address,
+           label,
+           label_type,
+           COALESCE(balance_normalized, 0::numeric) AS balance_normalized
+         FROM public.nodes
+         WHERE token_symbol = $1
+           AND address <> '${NULL_BURN_ADDRESS}'
+           AND address ~ $2
+           AND COALESCE(balance_normalized, 0::numeric) > 0::numeric
+       )
+       SELECT
+         bh.address,
+         bh.label,
+         bh.label_type,
+         bh.balance_normalized AS base_balance,
+         COUNT(DISTINCT n.token_symbol)::integer AS token_count,
+         COALESCE(
+           JSON_AGG(
+             JSON_BUILD_OBJECT(
+               'tokenSymbol', n.token_symbol,
+               'balance', COALESCE(n.balance_normalized, 0::numeric)
+             )
+             ORDER BY COALESCE(n.balance_normalized, 0::numeric) DESC
+           ) FILTER (WHERE n.token_symbol <> $1),
+           '[]'::json
+         ) AS other_tokens
+       FROM base_holders bh
+       INNER JOIN public.nodes n
+         ON n.address = bh.address
+        AND COALESCE(n.balance_normalized, 0::numeric) > 0::numeric
+       GROUP BY bh.address, bh.label, bh.label_type, bh.balance_normalized
+       HAVING COUNT(DISTINCT n.token_symbol) >= 2
+       ORDER BY COUNT(DISTINCT n.token_symbol) DESC, bh.balance_normalized DESC
+       LIMIT $3`,
+      [tokenSymbol, addressRegex, safeLimit],
+    ),
+    queryImpl(
+      `SELECT
+         address,
+         counterparty,
+         COALESCE(total_volume, 0::numeric) AS total_volume
+       FROM public.address_connections
+       WHERE token_symbol = $1
+         AND address < counterparty
+         AND address <> '${NULL_BURN_ADDRESS}'
+         AND counterparty <> '${NULL_BURN_ADDRESS}'
+         AND address ~ $2
+         AND counterparty ~ $2
+       ORDER BY total_volume DESC
+       LIMIT 8000`,
+      [tokenSymbol, addressRegex],
+    ),
+    queryImpl(
+      `SELECT
+         id,
+         address,
+         previous_label,
+         previous_label_type,
+         new_label,
+         new_label_type,
+         label_source,
+         label_confidence,
+         changed_at
+       FROM public.node_label_history
+       WHERE token_symbol = $1
+         AND (
+           COALESCE(previous_label_type, '') IS DISTINCT FROM COALESCE(new_label_type, '')
+           OR COALESCE(previous_label, '') IS DISTINCT FROM COALESCE(new_label, '')
+         )
+       ORDER BY changed_at DESC
+       LIMIT 30`,
+      [tokenSymbol],
+    ),
+  ]);
+
+  const baseStats = baseStatsResult.rows[0] ?? {};
+  const baseHolderCount = Math.max(0, Number(baseStats.base_holder_count ?? 0));
+  const baseSupply = Math.max(0, Number(baseStats.base_supply ?? 0));
+  const multiTokenHolderCount = Math.max(
+    0,
+    Number(baseStats.multi_token_holder_count ?? 0),
+  );
+  const multiTokenSharePct =
+    baseHolderCount > 0
+      ? Math.round(((multiTokenHolderCount / baseHolderCount) * 100) * 10) / 10
+      : 0;
+
+  const overlapPairs: TokenOverlapPairRecord[] = overlapResult.rows.map((row) => {
+    const sharedHolders = Math.max(0, Number(row.shared_holders ?? 0));
+    const otherTokenHolders = Math.max(
+      sharedHolders,
+      Number(row.other_holders ?? 0),
+    );
+    const sharedBaseBalance = Math.max(
+      0,
+      Number(row.shared_base_balance ?? 0),
+    );
+    const unionCount = baseHolderCount + otherTokenHolders - sharedHolders;
+    const baseOverlapPct =
+      baseHolderCount > 0
+        ? Math.round(((sharedHolders / baseHolderCount) * 100) * 10) / 10
+        : 0;
+    const jaccardPct =
+      unionCount > 0
+        ? Math.round(((sharedHolders / unionCount) * 100) * 10) / 10
+        : 0;
+    const sharedBaseSupplyPct =
+      baseSupply > 0
+        ? Math.round(((sharedBaseBalance / baseSupply) * 100) * 10) / 10
+        : 0;
+
+    return {
+      tokenSymbol: String(row.token_symbol ?? ""),
+      sharedHolders,
+      otherTokenHolders,
+      baseOverlapPct,
+      jaccardPct,
+      sharedBaseBalance,
+      sharedBaseSupplyPct,
+    };
+  });
+
+  const smartMoneyHolders: TokenMultiTokenWhaleRecord[] =
+    smartMoneyResult.rows.map((row) => {
+      const baseBalance = Math.max(0, Number(row.base_balance ?? 0));
+      const rawOther = Array.isArray(row.other_tokens) ? row.other_tokens : [];
+      const otherTokens = rawOther
+        .slice(0, 6)
+        .map((item) => ({
+          tokenSymbol: String(
+            (item as { tokenSymbol?: unknown })?.tokenSymbol ?? "",
+          ),
+          balance: Math.max(
+            0,
+            Number((item as { balance?: unknown })?.balance ?? 0),
+          ),
+        }))
+        .filter((item) => item.tokenSymbol && item.balance > 0);
+
+      return {
+        address: String(row.address ?? ""),
+        label: row.label ? String(row.label) : null,
+        labelType: row.label_type ? String(row.label_type) : null,
+        baseBalance,
+        baseSharePct:
+          baseSupply > 0
+            ? Math.round(((baseBalance / baseSupply) * 100) * 100) / 100
+            : 0,
+        tokenCount: Math.max(1, Number(row.token_count ?? 1)),
+        otherTokens,
+      };
+    });
+
+  const computedCentrality = computeNetworkCentrality(
+    edgesResult.rows.map((row) => ({
+      address: String(row.address ?? ""),
+      counterparty: String(row.counterparty ?? ""),
+      totalVolume: Number(row.total_volume ?? 0),
+    })),
+    safeLimit,
+  );
+
+  let topCentralityMetaMap = new Map<
+    string,
+    { label: string | null; labelType: string | null; balance: number }
+  >();
+  if (computedCentrality.topNodes.length > 0) {
+    const metaRes = await queryImpl(
+      `SELECT
+         address,
+         label,
+         label_type,
+         COALESCE(balance_normalized, 0::numeric) AS balance_normalized
+       FROM public.nodes
+       WHERE token_symbol = $1
+         AND address = ANY($2::text[])`,
+      [tokenSymbol, computedCentrality.topNodes.map((n) => n.address)],
+    );
+    topCentralityMetaMap = new Map(
+      metaRes.rows.map((row) => [
+        String(row.address ?? ""),
+        {
+          label: row.label ? String(row.label) : null,
+          labelType: row.label_type ? String(row.label_type) : null,
+          balance: Math.max(0, Number(row.balance_normalized ?? 0)),
+        },
+      ]),
+    );
+  }
+
+  const topNodes: TokenCentralityNodeRecord[] =
+    computedCentrality.topNodes.map((node) => {
+      const meta = topCentralityMetaMap.get(node.address);
+      return {
+        address: node.address,
+        label: meta?.label ?? null,
+        labelType: meta?.labelType ?? null,
+        balance: meta?.balance ?? 0,
+        degree: node.degree,
+        totalVolume: node.totalVolume,
+        twoHopReach: node.twoHopReach,
+        pageRankScore: node.pageRankScore,
+        centralityScore: node.centralityScore,
+        rank: node.rank,
+      };
+    });
+
+  const labelTransitions = transitionsResult.rows.map(mapLabelTransitionRow);
+
+  return {
+    tokenSymbol,
+    includeContracts,
+    baseHolderCount,
+    multiTokenHolderCount,
+    multiTokenSharePct,
+    overlapPairs,
+    smartMoneyHolders,
+    centrality: {
+      totalConnectedNodes: computedCentrality.totalConnectedNodes,
+      topNodes,
+    },
+    labelTransitions,
+    computedAt: new Date().toISOString(),
+  };
+}
+
+export async function getWalletIntel(
+  tokenSymbol: string,
+  address: string,
+  queryImpl: SqlQueryFn = databasePool.query.bind(databasePool),
+): Promise<WalletIntelRecord> {
+  const [holdingsRes, edgesRes, labelHistoryRes] = await Promise.all([
+    queryImpl(
+      `SELECT
+         n.token_symbol,
+         COALESCE(n.balance_normalized, 0::numeric) AS balance_normalized,
+         n.label,
+         n.label_type,
+         COALESCE(tm.current_supply_normalized::numeric, 0::numeric) AS current_supply
+       FROM public.nodes n
+       LEFT JOIN public.token_metadata tm
+         ON tm.token_symbol = n.token_symbol
+       WHERE n.address = $1
+         AND COALESCE(n.balance_normalized, 0::numeric) > 0::numeric
+       ORDER BY (n.token_symbol = $2) DESC, n.balance_normalized DESC
+       LIMIT 25`,
+      [address, tokenSymbol],
+    ),
+    queryImpl(
+      `SELECT
+         address,
+         counterparty,
+         COALESCE(total_volume, 0::numeric) AS total_volume
+       FROM public.address_connections
+       WHERE token_symbol = $1
+         AND address < counterparty
+         AND address <> '${NULL_BURN_ADDRESS}'
+         AND counterparty <> '${NULL_BURN_ADDRESS}'
+         AND address ~ '${WALLET_ADDRESS_REGEX}'
+         AND counterparty ~ '${WALLET_ADDRESS_REGEX}'
+       ORDER BY total_volume DESC
+       LIMIT 8000`,
+      [tokenSymbol],
+    ),
+    queryImpl(
+      `SELECT
+         id,
+         address,
+         previous_label,
+         previous_label_type,
+         new_label,
+         new_label_type,
+         label_source,
+         label_confidence,
+         changed_at
+       FROM public.node_label_history
+       WHERE token_symbol = $1
+         AND address = $2
+         AND (
+           COALESCE(previous_label_type, '') IS DISTINCT FROM COALESCE(new_label_type, '')
+           OR COALESCE(previous_label, '') IS DISTINCT FROM COALESCE(new_label, '')
+         )
+       ORDER BY changed_at DESC
+       LIMIT 20`,
+      [tokenSymbol, address],
+    ),
+  ]);
+
+  const holdings: WalletPortfolioHoldingRecord[] = holdingsRes.rows.map((row) => {
+    const sym = String(row.token_symbol ?? "");
+    const balance = Math.max(0, Number(row.balance_normalized ?? 0));
+    const supply = Math.max(0, Number(row.current_supply ?? 0));
+    return {
+      tokenSymbol: sym,
+      balance,
+      sharePct:
+        supply > 0
+          ? Math.min(100, Math.round(((balance / supply) * 100) * 100) / 100)
+          : 0,
+      label: row.label ? String(row.label) : null,
+      labelType: row.label_type ? String(row.label_type) : null,
+      isCurrentToken: sym === tokenSymbol,
+    };
+  });
+
+  const computedCentrality = computeNetworkCentrality(
+    edgesRes.rows.map((row) => ({
+      address: String(row.address ?? ""),
+      counterparty: String(row.counterparty ?? ""),
+      totalVolume: Number(row.total_volume ?? 0),
+    })),
+    15,
+  );
+  const walletCentrality = computedCentrality.rankedMap.get(address);
+
+  return {
+    tokenSymbol,
+    address,
+    holdings,
+    centrality: walletCentrality
+      ? {
+          rank: walletCentrality.rank,
+          totalConnectedNodes: computedCentrality.totalConnectedNodes,
+          centralityScore: walletCentrality.centralityScore,
+          degree: walletCentrality.degree,
+          totalVolume: walletCentrality.totalVolume,
+          twoHopReach: walletCentrality.twoHopReach,
+        }
+      : null,
+    labelHistory: labelHistoryRes.rows.map(mapLabelTransitionRow),
     computedAt: new Date().toISOString(),
   };
 }
