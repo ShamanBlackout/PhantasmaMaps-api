@@ -12,7 +12,12 @@ npm run sync
 npm run backfill
 npm run backfill:dry-run
 npm run label:dry-run
+npm run label:review-sample
 npm run sync:nodes-normalized
+npm run verify:indexes
+npm run maintenance:zero-stale
+npm run check
+npm test
 npm run test:rpc
 npm run test:db-snapshot
 npm run cleanup:claims
@@ -43,33 +48,38 @@ npm run cleanup:claims
 
 ## DESCRIPTION
 
-PhantasmaMaps-api ingests transfer activity from the Phantasma chain, normalizes token metadata and balances, stores the result in PostgreSQL, and exposes an HTTP API for graph and transaction lookups. The codebase is split into four main concerns:
+PhantasmaMaps-api ingests transfer, mint, burn, and KCAL gas-fee activity from the Phantasma chain, normalizes token metadata and balances, stores derived graph/analytics tables in PostgreSQL, and exposes an HTTP API for graph, holder, transaction, token health, Saturn DEX flow, network overlap, and wallet intelligence queries. The codebase is split into five main concerns:
 
 1. RPC access and throttling.
-2. Transfer extraction and normalization.
-3. Database upsert, sync-state, and block-claim management.
-4. API read endpoints for consumers.
+2. Transfer extraction, KCAL `gas_fee` event separation, same-transaction ping-pong dust filtering, and normalization.
+3. Database upsert, sync-state, block-claim management, daily token health/issuance metrics, and embedded monthly wallet-labeling scheduling (PostgreSQL advisory lock `73421901`).
+4. Server-side token pricing (`SaturnX`, `CoinGecko`, explorer fallback) and Saturn DEX trade attribution.
+5. Read-only HTTP API endpoints for graph, transaction, analytics, and wallet intelligence consumers.
 
-The worker side processes blocks by height. Each block is claimed through the `block_sync_claims` table, fetched from RPC, parsed into transfers, enriched with balances and token metadata, then written into `transactions`, `nodes`, `edges`, `token_metadata`, and `sync_state`. The chain-wide checkpoint uses the synthetic token symbol `__chain__` to represent the highest contiguous completed block.
+The worker side processes blocks by height. Each block is claimed through the `block_sync_claims` table, fetched from RPC, parsed into transfers (`transfer`, `mint`, `burn`, `gas_fee`), enriched with balances and token metadata, then written into `transactions`, `nodes`, `edges`, `token_metadata`, `address_connections`, `token_daily_metrics`, `wallet_daily_activity`, and `sync_state`. The chain-wide checkpoint uses the synthetic token symbol `__chain__` to represent the highest contiguous completed block.
 
 ## PROJECT STRUCTURE
 
 ```text
 src/
-  apiServer.ts        # Express app assembly + server lifecycle
-  http/               # shared request parsing, response envelopes, cache keys, deps
-  routes/             # route handlers grouped by area
-  database.ts         # barrel re-exporting src/db/*
-  db/                 # pools, ingestion, graph/list queries, analytics, API cache
+  apiServer.ts                 # Express app assembly + server lifecycle
+  http/                        # shared request parsing, response envelopes, cache keys, deps
+  routes/                      # route handlers grouped by area (system, tokens, tokenGraph, addressGraph, lists, analytics)
+  database.ts                  # barrel re-exporting src/db/*
+  db/                          # pools, ingestion, graph/list queries, analytics, API cache
   rpcClient.ts
   syncService.ts
   transferParser.ts
+  tokenPriceService.ts         # server-side price aggregation with stale cache fallback
+  saturnTradesService.ts       # live SaturnX trade feed + on-chain pool fallback
+  monthlyLabelingScheduler.ts  # advisory-locked monthly heuristic labeling scheduler
+  knownAddressRegistry.ts      # curated exchange/treasury/contract address labels
   ...other worker and utility entrypoints
 sql/
   migrations/
     001_init.sql
     ...
-    010_address_connections.sql
+    020_token_health_metrics.sql
   maintenance/
     004_truncate_all.sql
 README.md
@@ -97,9 +107,9 @@ src/transferParser.ts ----> src/syncService.ts ----> src/database.ts ----> Postg
 
 1. A worker determines the next block to process from `block_sync_claims`.
 2. `src/rpcClient.ts` fetches the block, account balances, and token metadata.
-3. `src/transferParser.ts` pairs `TOKENSEND` and `TOKENRECEIVE` events into transfers.
-4. `src/syncService.ts` enriches those transfers with node balances and token metadata.
-5. `src/database.ts` persists transfers, nodes, edges, token metadata, and sync checkpoints.
+3. `src/transferParser.ts` pairs `TOKENSEND` and `TOKENRECEIVE` events into transfers, separates `gas_fee` events from voluntary burns, and filters same-tx ping-pong dust transfers.
+4. `src/syncService.ts` enriches those events with node balances and token metadata.
+5. `src/database.ts` persists transfers, nodes, edges, connection summaries, daily metrics, token metadata, and sync checkpoints.
 6. `advanceChainSyncHeightFromClaims()` advances `__chain__` only when the completed range is contiguous.
 7. `src/apiServer.ts` serves query endpoints from the stored data.
 
@@ -138,11 +148,16 @@ sql/migrations/013_query_cache.sql
 sql/migrations/014_transaction_event_kind.sql
 sql/migrations/015_graph_query_indexes.sql
 sql/migrations/016_api_precomputed_views.sql
+sql/migrations/017_db_maintenance_and_index_cleanup.sql
+sql/migrations/018_gas_fee_separation.sql
+sql/migrations/019_pg_cron_maintenance.sql
+sql/migrations/020_token_health_metrics.sql
 ```
 
-If you use a dedicated cache database (`CACHE_DATABASE_URL`), apply
-`sql/migrations/013_query_cache.sql` to the cache DB connection.
-Apply all other migrations to the main database connection.
+Notes:
+- If you use a dedicated cache database (`CACHE_DATABASE_URL`), apply `sql/migrations/013_query_cache.sql` to the cache DB connection and apply all other migrations to the main database connection.
+- Migrations `015`, `017`, and `018` include `CREATE INDEX CONCURRENTLY` or `VACUUM` statements and must run with autocommit enabled (outside a multi-statement `BEGIN`/`COMMIT` transaction block).
+- `019_pg_cron_maintenance.sql` configures recurring `pg_cron` jobs (requires the `pg_cron` extension).
 
 4. Start the API or one of the worker commands.
 
@@ -172,6 +187,10 @@ psql $env:DATABASE_URL -f .\sql/migrations/013_query_cache.sql
 psql $env:DATABASE_URL -f .\sql/migrations/014_transaction_event_kind.sql
 psql $env:DATABASE_URL -f .\sql/migrations/015_graph_query_indexes.sql
 psql $env:DATABASE_URL -f .\sql/migrations/016_api_precomputed_views.sql
+psql $env:DATABASE_URL -f .\sql/migrations/017_db_maintenance_and_index_cleanup.sql
+psql $env:DATABASE_URL -f .\sql/migrations/018_gas_fee_separation.sql
+psql $env:DATABASE_URL -f .\sql/migrations/019_pg_cron_maintenance.sql
+psql $env:DATABASE_URL -f .\sql/migrations/020_token_health_metrics.sql
 ```
 
 Bash example:
@@ -194,7 +213,11 @@ for file in \
   sql/migrations/013_query_cache.sql \
   sql/migrations/014_transaction_event_kind.sql \
   sql/migrations/015_graph_query_indexes.sql \
-  sql/migrations/016_api_precomputed_views.sql; do
+  sql/migrations/016_api_precomputed_views.sql \
+  sql/migrations/017_db_maintenance_and_index_cleanup.sql \
+  sql/migrations/018_gas_fee_separation.sql \
+  sql/migrations/019_pg_cron_maintenance.sql \
+  sql/migrations/020_token_health_metrics.sql; do
   psql "$DATABASE_URL" -f "$file"
 done
 ```
@@ -295,6 +318,9 @@ main DB, updates `api_query_cache`, and serves the fresh response.
 `PHANTASMA_API_CORS_ORIGINS`
 : Comma-separated allowed origins. If omitted, CORS is permissive and a startup warning is logged when `NODE_ENV=production`; set it to the deployed frontend origin(s) in production.
 
+`PHANTASMA_API_ACCESS_LOG`
+: HTTP access logging toggle (`false` disables stdout request logging outside test processes). Default: enabled.
+
 ### Token Prices
 
 Prices are fetched server-side so browsers never contact third-party price feeds
@@ -323,6 +349,35 @@ if every source fails, the last good quote is served with `stale: true`.
 `PRICE_STALE_MAX_MS`
 : How long the last good quote may be served when all sources fail. Default:
   `3600000`.
+
+### Saturn DEX & Entity Labeling
+
+`SATURN_POOL_ADDRESSES`
+: Comma-separated `S3d...` Saturn DEX contract/pool addresses used for on-chain swap fallback and DEX flow attribution. Defaults to the configured mainnet Saturn pool addresses.
+
+`KNOWN_ADDRESS_LABELS_JSON`
+: Optional JSON object mapping wallet/contract addresses to curated entity labels (e.g., exchange, treasury, pool) that take precedence in entity flow attribution and labeling.
+
+`PHANTASMA_MONTHLY_LABELING_ENABLED`
+: Enables the embedded monthly heuristic labeling scheduler (coordinated via PostgreSQL advisory lock `73421901`). Default: `true`.
+
+`PHANTASMA_MONTHLY_LABELING_DAY_UTC`
+: UTC day of month (`1..28`) to run scheduled labeling. Default: `1`.
+
+`PHANTASMA_MONTHLY_LABELING_HOUR_UTC`
+: UTC hour (`0..23`) to run scheduled labeling. Default: `5`.
+
+`PHANTASMA_MONTHLY_LABELING_MAX_UPDATES`
+: Maximum label updates per scheduled run (`1..100000`). Default: `5000`.
+
+`PHANTASMA_MONTHLY_LABELING_MIN_CONFIDENCE`
+: Minimum confidence score (`0..1`) required to apply heuristic labels. Default: `0.75`.
+
+`PHANTASMA_MONTHLY_LABELING_CHECK_INTERVAL_MS`
+: Interval between scheduler due-time checks (`1000..86400000`). Default: `600000`.
+
+`PHANTASMA_MONTHLY_LABELING_RETRY_COOLDOWN_MS`
+: Cooldown before retrying after a scheduler run error (`1000..86400000`). Default: `3600000`.
 
 ### RPC
 
@@ -478,11 +533,23 @@ When no `--label-token` is provided, the scorer runs token-by-token batching aut
 `node ./node_modules/tsx/dist/cli.mjs src/labelingDryRun.ts --label-days=30 --label-token=SOUL --label-apply --label-min-confidence=0.8 --label-max-updates=200`
 : Applies candidate labels to `nodes` and writes audit rows to `node_label_history`. Re-runs only write history when the label, confidence, or evidence actually changes. Scored wallets that no longer qualify have their heuristic label cleared (also audited); add `--label-keep-stale` to skip that. Manual labels are protected by default; add `--label-overwrite-manual` only when intentionally replacing manually curated labels.
 
-`node ./node_modules/tsx/dist/cli.mjs src/labelingReviewSample.ts --label-source=heuristic_rubric_v1 --label-token=SOUL --label-per-label=8 --label-max-total=80`
+`npm run label:review-sample` (or `node ./node_modules/tsx/dist/cli.mjs src/labelingReviewSample.ts --label-source=heuristic_rubric_v1 --label-token=SOUL --label-per-label=8 --label-max-total=80`)
 : Produces a stratified manual-review sample in `labeling-review-sample.json` with current label evidence, recent activity, and blank review fields to annotate.
 
 `npm run sync:nodes-normalized`
 : Refreshes token metadata and tracked node balances, then normalizes node, edge, and transaction amounts.
+
+`npm run verify:indexes`
+: Verifies expected PostgreSQL indexes are present on the target database.
+
+`npm run maintenance:zero-stale`
+: Zeroes stale balances on inactive token node rows via `src/zeroStaleTokenRows.ts`.
+
+`npm run check`
+: Runs TypeScript type-checking (`tsc --noEmit`).
+
+`npm test`
+: Runs the full Node test suite (`src/**/*.test.ts`). Execute `npm run test:contract` for API route contract tests or `npm run test:unit` for rubric unit tests.
 
 `npm run find-first-transfer`
 : Scans blocks upward from a hardcoded starting point until a block with transfers is found.
@@ -676,6 +743,11 @@ Important deployment note: the compose file does not provision PostgreSQL. The c
 
 ## HTTP API
 
+### `GET /live` and `GET /openapi.json`
+
+- `GET /live`: lightweight liveness probe returning `{ ok: true }` without querying PostgreSQL.
+- `GET /openapi.json`: serves the embedded OpenAPI specification JSON.
+
 ### `GET /health`
 
 Returns `{ ok: true }` when the API can reach PostgreSQL.
@@ -777,7 +849,7 @@ Example response:
 
 ### `GET /tokens`
 
-Returns distinct token symbols available in stored transactions.
+Returns distinct token symbols available in stored transactions, along with optional `iconTokens` (symbols with cached icon assets) and `saturnTokens` (tracked symbols also listed on Saturn DEX).
 
 Example request:
 
@@ -789,9 +861,31 @@ Example response:
 
 ```json
 {
-  "items": ["BNB", "KCAL", "SOUL"]
+  "items": ["BNB", "KCAL", "SOUL"],
+  "iconTokens": ["KCAL", "SOUL"],
+  "saturnTokens": ["KCAL", "SOUL"]
 }
 ```
+
+### `GET /tokens/:tokenSymbol/icon`
+
+Serves a cached token logo image for `:tokenSymbol` when available.
+
+### `GET /tokens/:tokenSymbol/activity/:address`
+
+Returns 30-day (configurable `days=1..365`, default `30`) daily activity buckets and directional flow breakdown for a wallet in a given token, backed by `wallet_daily_activity` and `transactions`.
+
+### `GET /tokens/:tokenSymbol/wallet-intel/:address`
+
+Returns combined wallet intelligence for a wallet in `:tokenSymbol`:
+
+- Network centrality metrics (`degree`, `centralityScore`, `centralityRank`, inbound/outbound/mutual partner counts).
+- Cross-token portfolio holdings (`alsoHolds`) across all tracked tokens held by that address.
+- Label audit trail (`labelHistory`) from `node_label_history` (excluding redundant same-label re-affirmations).
+
+### `GET /saturn/trades`
+
+Returns recent Saturn DEX trades (`token` or `tokenSymbol` optional filter, `limit=1..50`, default `20`). Queries SaturnX first and falls back to on-chain transfers involving `SATURN_POOL_ADDRESSES` (`source: "saturnx" | "onchain"`).
 
 ### `GET /tokens/:tokenSymbol/metadata`
 
@@ -1044,6 +1138,40 @@ Example response:
 }
 ```
 
+### `GET /graph/token/:tokenSymbol/staged` and `GET /graph/token/:tokenSymbol/max`
+
+- `/graph/token/:tokenSymbol/staged`: returns staged core/expanded token graph slices capped via `PHANTASMA_TOKEN_GRAPH_STAGE_BASE_EDGE_LIMIT`.
+- `/graph/token/:tokenSymbol/max`: returns the maximum permitted full-token edge budget.
+
+### `GET /graph/address/:address/staged`
+
+Returns staged address subgraph payloads (initial core capped at `PHANTASMA_GRAPH_STAGE_CORE_EDGE_LIMIT`) for progressive UI rendering.
+
+### `GET /connections/address/:address`
+
+Returns direct counterparty connections for `:address` (requires `token` query parameter), enriched with directional flow stats joined over indexed `public.transactions` (`event_kind = 'transfer'`): `sentVolume`, `receivedVolume`, `sentCount`, and `receivedCount` per counterparty.
+
+### `GET /trace/paths`
+
+Traces directed multi-hop fund flows from `from` to `to` within `token`:
+
+- Query parameters: `token`, `from`, `to` (required), `maxHops` (`1..8`, default `5`), `limit` (`1..100`, default `20`).
+
+### `GET /search` and `GET /wallets/summary`
+
+- `GET /search?token=:symbol&q=:query&limit=:limit`: searches matching holder addresses/labels (`q` length `2..128`, `limit` `1..25`).
+- `GET /wallets/summary?token=:symbol&addresses=a,b&windowDays=7`: returns activity and balance summaries for up to 25 unique addresses (`windowDays` `1..365`).
+
+### Analytics & Precomputed Views
+
+- `GET /analytics/tokens/:tokenSymbol/health?days=30` (`1..365`): returns Nakamoto coefficient, HHI concentration index, Gini coefficient, daily mint/burn/net issuance (excluding `gas_fee`), holder size bands, dormancy/HODL waves, and daily/annualized velocity.
+- `GET /analytics/tokens/:tokenSymbol/flows?days=30&limit=30` (`days` `1..365`, `limit` `5..100`): returns Saturn DEX buy/sell volume and swappers, exchange & treasury net flows, entity category breakdown, and whale alert feed.
+- `GET /analytics/tokens/:tokenSymbol/network?includeContracts=false&limit=15` (`limit` `5..50`): returns cross-token holder overlap, recent label transitions (`Hub -> Hub` re-affirmations excluded), network centrality & key hubs, and multi-token whales.
+- `GET /analytics/tokens/:tokenSymbol/timeseries?days=90` (`1..3650`): returns `token_daily_metrics` time series.
+- `GET /analytics/tokens/:tokenSymbol/top-movers?windowDays=7&limit=20` (`windowDays` `1..365`, `limit` `1..200`): returns largest balance deltas over the window.
+- `GET /analytics/tokens/:tokenSymbol/highlights`: returns 24h top movers and trailing 8-day highlights.
+- `GET /precomputed/tokens/:tokenSymbol/overview` & `POST /analytics/tokens/:tokenSymbol/refresh`: reads/refreshes persisted `api_precomputed_views` payloads.
+
 ### `GET /transactions`
 
 Returns paginated transaction data. `total` counts all matching grouped
@@ -1060,6 +1188,8 @@ Query parameters:
 - `address`: optional source or destination address.
 - `dir`: optional direction relative to `address`. Allowed values: `from` or `to`.
 - `counterparty`: optional partial match for the opposite address.
+- `eventKind`: optional event-kind filter (`transfer`, `mint`, `burn`, `gas_fee`, or `all`).
+- `includeGasFees`: optional boolean (`true`/`1`). Defaults to `false`, excluding `event_kind = 'gas_fee'` KCAL noise from standard transfer listings.
 - `startTime`: optional inclusive UTC ISO datetime lower bound.
 - `endTime`: optional inclusive UTC ISO datetime upper bound.
 - `minAmount`: optional inclusive lower bound on `amountNormalized`.
@@ -1129,7 +1259,7 @@ Example response:
 : Directed transfer relationships, typically one row per matched transfer event pair.
 
 `transactions`
-: Transfer ledger with block height, token, participants, and optional raw metadata.
+: Transfer ledger with block height, token, participants, `event_kind` (`transfer`, `mint`, `burn`, `gas_fee`), `related_address`, and optional raw metadata.
 
 `token_metadata`
 : Token decimals, supply, flags, and raw token metadata.
@@ -1139,6 +1269,23 @@ Example response:
 
 `block_sync_claims`
 : Worker coordination table with `pending`, `claimed`, `completed`, and `failed` states.
+
+### Analytics, Labeling & Cache Tables
+
+`address_connections`
+: Materialized direct counterparty summaries (`address`, `counterparty`, transaction counts and volume). Directional flows are joined dynamically against `transactions`.
+
+`token_daily_metrics`
+: Daily token metrics including gas-fee separation (`gas_fee_count`, `gas_fee_volume` from `018`) and health metrics (`minted_amount`, `burned_amount`, `net_issuance`, `nakamoto_coefficient`, `hhi_index` from `020`).
+
+`wallet_daily_activity`
+: Per-wallet daily send/receive transfer counts and volumes used for activity sparklines and top-mover windows.
+
+`node_label_scores` & `node_label_history`
+: Heuristic scoring snapshots (`label-rubric-v2`) and immutable label transition audit trail.
+
+`api_query_cache` & `api_precomputed_views`
+: Persistent TTL-backed query cache and precomputed overview payloads.
 
 ### Migration Files
 
@@ -1168,6 +1315,42 @@ Example response:
 
 `sql/migrations/008_block_sync_claims.sql`
 : Creates the distributed claim table used by workers.
+
+`sql/migrations/009_performance_indexes.sql`
+: Adds composite indexes for transaction, subgraph, and activity query paths.
+
+`sql/migrations/010_address_connections.sql`
+: Creates `address_connections` materialized counterparty summary table.
+
+`sql/migrations/011_analytics_daily.sql`
+: Creates `token_daily_metrics`, `wallet_daily_activity`, and supporting daily rollup structures.
+
+`sql/migrations/012_labeling_support.sql`
+: Adds label columns on `nodes` plus `node_label_scores` and `node_label_history`.
+
+`sql/migrations/013_query_cache.sql`
+: Creates `api_query_cache` for persistent response caching (can live in `CACHE_DATABASE_URL`).
+
+`sql/migrations/014_transaction_event_kind.sql`
+: Adds `event_kind` and `related_address` on `transactions` for mint/burn attribution.
+
+`sql/migrations/015_graph_query_indexes.sql`
+: Adds concurrent composite indexes on `edges` for staged graph hot paths.
+
+`sql/migrations/016_api_precomputed_views.sql`
+: Creates `api_precomputed_views` for persisted token overview payloads.
+
+`sql/migrations/017_db_maintenance_and_index_cleanup.sql`
+: Enables `pg_stat_statements`, tunes autovacuum on high-churn tables, and drops redundant legacy indexes.
+
+`sql/migrations/018_gas_fee_separation.sql`
+: Adds `gas_fee_count` and `gas_fee_volume` to `token_daily_metrics` and indexes non-transfer `event_kind` rows.
+
+`sql/migrations/019_pg_cron_maintenance.sql`
+: Schedules recurring `pg_cron` cache pruning and database maintenance jobs.
+
+`sql/migrations/020_token_health_metrics.sql`
+: Adds `minted_amount`, `burned_amount`, `net_issuance`, `nakamoto_coefficient`, and `hhi_index` to `token_daily_metrics`.
 
 ## OPERATIONAL MODEL
 
