@@ -1,5 +1,5 @@
 # Build stage: install all deps and bundle the entrypoints with esbuild.
-FROM node:22-bookworm-slim AS build
+FROM node:25-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ COPY src ./src
 RUN npm run build
 
 # Runtime stage: the bundles are self-contained, so no node_modules are needed.
-FROM node:22-bookworm-slim
+FROM node:25-bookworm-slim
 
 WORKDIR /app
 ENV NODE_ENV=production
