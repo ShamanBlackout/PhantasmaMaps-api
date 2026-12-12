@@ -598,6 +598,27 @@ test("adds security headers, sanitizes X-Request-Id, and returns JSON 404 envelo
   assert.notEqual(unsafeIdRes.headers["x-request-id"], "bad id with spaces!");
 });
 
+test("exposes X-Detected-Country header from valid CDN country headers before cache middleware", async () => {
+  const app = createApiApp(createDeps());
+
+  const detectedRes = await request(app)
+    .get("/sync-status")
+    .set("Origin", "http://localhost:3001")
+    .set("CF-IPCountry", "kr");
+  assert.equal(detectedRes.status, 200);
+  assert.equal(detectedRes.headers["x-detected-country"], "KR");
+  assert.match(
+    String(detectedRes.headers["access-control-expose-headers"] || ""),
+    /X-Detected-Country/i,
+  );
+
+  const ignoredRes = await request(app)
+    .get("/sync-status")
+    .set("CF-IPCountry", "XX");
+  assert.equal(ignoredRes.status, 200);
+  assert.equal(ignoredRes.headers["x-detected-country"], undefined);
+});
+
 test("GET /openapi.json returns OpenAPI 3.1 document", async () => {
   const app = createApiApp(createDeps());
   const response = await request(app).get("/openapi.json");

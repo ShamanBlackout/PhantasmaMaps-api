@@ -4,6 +4,7 @@ import { databasePool } from "./connection";
 import {
   findAddressPaths,
   getAddressConnections,
+  getAddressSubgraph,
   getFullTokenGraph,
 } from "./graphQueries";
 
@@ -275,4 +276,146 @@ test("getAddressConnections returns directional sent/received breakdown per coun
       receivedCount: 0,
     },
   ]);
+});
+
+test("getAddressSubgraph depth=2 short-circuits when hop-1 saturates edgeLimit", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(databasePool, "query", (async (text: string) => {
+    calls.push(text);
+    if (text.includes("FROM public.nodes")) {
+      return rowsResult([
+        {
+          address: "PROOT_SAT",
+          token_symbol: "TESTSAT",
+          balance: "500",
+          balance_normalized: "500",
+          label: "Root",
+          label_type: "hub",
+          label_source: "manual",
+          label_confidence: "1",
+          metadata: null,
+        },
+        {
+          address: "PEER_1",
+          token_symbol: "TESTSAT",
+          balance: "100",
+          balance_normalized: "100",
+          label: null,
+          label_type: null,
+          label_source: null,
+          label_confidence: null,
+          metadata: null,
+        },
+      ]);
+    }
+    return rowsResult([
+      {
+        id: "1",
+        token_symbol: "TESTSAT",
+        from_address: "PROOT_SAT",
+        to_address: "PEER_1",
+        amount: "10",
+        amount_normalized: "10",
+        tx_hash: "0x1",
+        event_index: 0,
+      },
+      {
+        id: "2",
+        token_symbol: "TESTSAT",
+        from_address: "PEER_1",
+        to_address: "PROOT_SAT",
+        amount: "5",
+        amount_normalized: "5",
+        tx_hash: "0x2",
+        event_index: 0,
+      },
+    ]);
+  }) as never);
+
+  const result = await getAddressSubgraph("TESTSAT", "PROOT_SAT", 2, 2);
+  assert.equal(result.edges.length, 2);
+  assert.equal(calls.length, 2);
+  assert.ok(!calls.some((sql) => sql.includes("WITH RECURSIVE")));
+  assert.ok(!calls.some((sql) => sql.includes("ANY($2::text[])") && sql.includes("public.edges")));
+});
+
+test("getAddressSubgraph depth=2 expands unique frontier addresses and deduplicates hop-1 edges", async (t) => {
+  const queries: Array<{ text: string; values: unknown[] }> = [];
+  t.mock.method(databasePool, "query", (async (text: string, values: unknown[]) => {
+    queries.push({ text, values });
+    if (text.includes("from_address = $2")) {
+      return rowsResult([
+        {
+          id: "10",
+          token_symbol: "TESTHOP",
+          from_address: "PROOT_HOP",
+          to_address: "PEER_A",
+          amount: "50",
+          amount_normalized: "50",
+          tx_hash: "0x10",
+          event_index: 0,
+        },
+        {
+          id: "11",
+          token_symbol: "TESTHOP",
+          from_address: "PEER_B",
+          to_address: "PROOT_HOP",
+          amount: "20",
+          amount_normalized: "20",
+          tx_hash: "0x11",
+          event_index: 0,
+        },
+      ]);
+    }
+    if (text.includes("from_address = ANY($2::text[])")) {
+      return rowsResult([
+        // Duplicate hop-1 edge must be ignored cleanly
+        {
+          id: "10",
+          token_symbol: "TESTHOP",
+          from_address: "PROOT_HOP",
+          to_address: "PEER_A",
+          amount: "50",
+          amount_normalized: "50",
+          tx_hash: "0x10",
+          event_index: 0,
+        },
+        {
+          id: "12",
+          token_symbol: "TESTHOP",
+          from_address: "PEER_A",
+          to_address: "PEER_C",
+          amount: "15",
+          amount_normalized: "15",
+          tx_hash: "0x12",
+          event_index: 0,
+        },
+      ]);
+    }
+    if (text.includes("FROM public.nodes")) {
+      return rowsResult([
+        {
+          address: "PROOT_HOP",
+          token_symbol: "TESTHOP",
+          balance: "500",
+          balance_normalized: "500",
+          label: "Root",
+          label_type: "hub",
+          label_source: "manual",
+          label_confidence: "1",
+          metadata: null,
+        },
+      ]);
+    }
+    throw new Error(`unexpected query: ${text}`);
+  }) as never);
+
+  const result = await getAddressSubgraph("TESTHOP", "PROOT_HOP", 2, 5);
+  assert.deepEqual(
+    result.edges.map((e) => e.id),
+    ["10", "11", "12"],
+  );
+  const hop2Query = queries.find((q) => q.text.includes("ANY($2::text[])") && q.text.includes("public.edges"));
+  assert.ok(hop2Query);
+  assert.deepEqual(hop2Query.values[1], ["PEER_A", "PEER_B"]);
 });

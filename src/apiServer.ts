@@ -27,6 +27,28 @@ function readAllowedCorsOrigins(): string[] {
     .filter(Boolean);
 }
 
+const COUNTRY_HEADER_NAMES = [
+  "cf-ipcountry",
+  "x-vercel-ip-country",
+  "cloudfront-viewer-country",
+  "x-country-code",
+] as const;
+
+function readDetectedCountryCode(request: Request): string | null {
+  for (const headerName of COUNTRY_HEADER_NAMES) {
+    const rawValue = request.headers[headerName];
+    const normalized = String(
+      Array.isArray(rawValue) ? rawValue[0] : (rawValue ?? ""),
+    )
+      .trim()
+      .toUpperCase();
+    if (/^[A-Z]{2}$/.test(normalized) && normalized !== "XX" && normalized !== "T1") {
+      return normalized;
+    }
+  }
+  return null;
+}
+
 export function createApiApp(deps: ApiServerDeps = defaultDeps) {
   const app = express();
   app.disable("x-powered-by");
@@ -36,10 +58,15 @@ export function createApiApp(deps: ApiServerDeps = defaultDeps) {
   app.use(
     cors({
       origin: allowedOrigins.length > 0 ? allowedOrigins : true,
+      exposedHeaders: ["X-Request-Id", "X-Detected-Country"],
     }),
   );
 
-  app.use((_request: Request, response: Response, next: NextFunction) => {
+  app.use((request: Request, response: Response, next: NextFunction) => {
+    const detectedCountry = readDetectedCountryCode(request);
+    if (detectedCountry) {
+      response.setHeader("X-Detected-Country", detectedCountry);
+    }
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("X-Frame-Options", "DENY");
